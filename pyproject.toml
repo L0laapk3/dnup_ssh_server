@@ -1,0 +1,18 @@
+[project]
+name = "dnup"
+version = "0.1.0"
+description = "The dnup card game in your terminal"
+requires-python = ">=3.10"
+
+[project.scripts]
+dnup = "dnup.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["dnup"]

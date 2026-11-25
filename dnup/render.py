@@ -1,0 +1,152 @@
+"""Terminal rendering, in the style of the scoutgame reference CLI."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+
+from .engine import LETTERS, Card, Game
+
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+INVERT = "\x1b[7m"
+
+# Indexed by card value - 1.
+COLORS = [
+    "\x1b[38;2;64;108;187m",
+    "\x1b[38;2;7;139;204m",
+    "\x1b[38;2;0;174;220m",
+    "\x1b[38;2;0;164;167m",
+    "\x1b[38;2;43;170;30m",
+    "\x1b[38;2;170;205;2m",
+    "\x1b[38;2;253;208;0m",
+    "\x1b[38;2;244;170;17m",
+    "\x1b[38;2;235;127;0m",
+    "\x1b[38;2;230;34;64m",
+]
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+MAX_WIDTH = 80
+
+
+def visible_len(s: str) -> int:
+    return len(ANSI.sub("", s))
+
+
+class Painter:
+    def __init__(self, color: bool = True):
+        self.color = color
+
+    def style(self, text: str, *codes: str) -> str:
+        if not self.color or not codes:
+            return text
+        return "".join(codes) + text + RESET
+
+    def value(self, v: int, emphasis: str = BOLD, width: int = 0) -> str:
+        return self.style(f"{v:<{width}}", COLORS[v - 1], emphasis)
+
+    def card_inline(self, card: Card) -> str:
+        return (
+            self.value(card.top, BOLD)
+            + self.style("/", DIM)
+            + self.value(card.bottom, DIM)
+        )
+
+    def cards_inline(self, cards: Sequence[Card]) -> str:
+        return " ".join(self.card_inline(c) for c in cards)
+
+    def card_rows(self, cards: Sequence[Card], numbered: bool = False) -> list[str]:
+        rows = []
+        if numbered:
+            rows.append("".join(f" {i:<2}" for i in range(1, len(cards) + 1)))
+        rows.append("┌──" * len(cards))
+        rows.append("".join("│" + self.value(c.top, BOLD, 2) for c in cards))
+        rows.append("".join("│" + self.value(c.bottom, DIM, 2) for c in cards))
+        return rows
+
+    def tokens(self, game: Game, p: int) -> str:
+        t = game.tokens[p]
+        if game.two_player:
+            return "●" * t + "○" * (game.target - t)
+        letters = "".join(
+            self.style(LETTERS[i], BOLD) if i < t else self.style("·", DIM) for i in range(4)
+        )
+        return letters + ("+" * (t - 4) if t > 4 else "")
+
+    def board(self, game: Game, viewer: int | None) -> str:
+        w = max(len(n) for n in game.names)
+        out = [""]
+        if game.two_player:
+            out.append(f"{'':>{w}}  cards  rounds  areas")
+        else:
+            out.append(f"{'':>{w}}  cards  tokens")
+        for p in game.order:
+            name = game.names[p]
+            status = ""
+            if p in game.finished:
+                status = self.style("out", DIM)
+            elif p == game.active and not game.round_over:
+                active_where = f" {game.slot_desc(game.current_area)}" if game.two_player else ""
+                status = self.style(f"◂ playing{active_where}", BOLD)
+            if p == viewer:
+                name = self.style(f"{name:>{w}}", BOLD)
+            else:
+                name = f"{name:>{w}}"
+            tok = self.tokens(game, p)
+            pad = " " * (6 - visible_len(tok))
+            if game.two_player:
+                owned = [a for a in game.areas if a.owner == p]
+                areas = ", ".join(game.slot_desc(a) for a in owned)
+                out.append(f"{name}  {len(game.hands[p]):>5}  {tok}{pad}  {areas}  {status}".rstrip())
+            else:
+                out.append(f"{name}  {len(game.hands[p]):>5}  {tok}{pad}  {status}".rstrip())
+        out.append("")
+
+        blocks = []
+        for a in game.areas:
+            if not a.cards:
+                continue
+            head = self.style(a.label, INVERT, BOLD) + " " + game.names[a.owner]
+            if game.two_player:
+                head += f" (area {a.slot + 1})"
+            blocks.append([head, *self.card_rows(a.cards)])
+        if blocks:
+            out += layout(blocks)
+        else:
+            out.append(self.style("no sets on the table", DIM))
+        out.append("")
+
+        if viewer is not None and game.hands[viewer]:
+            out.append("your hand")
+            out += self.card_rows(game.hands[viewer], numbered=True)
+            out.append("")
+        return "\n".join(out) + "\n"
+
+
+def layout(blocks: list[list[str]], gap: int = 4) -> list[str]:
+    """Place equally tall blocks of lines side by side, wrapping at MAX_WIDTH."""
+    lines: list[str] = []
+    row: list[list[str]] = []
+    row_width = 0
+
+    def flush() -> None:
+        if not row:
+            return
+        widths = [max(visible_len(s) for s in b) for b in row]
+        for i in range(len(row[0])):
+            parts = [b[i] + " " * (wd - visible_len(b[i])) for b, wd in zip(row, widths)]
+            lines.append((" " * gap).join(parts).rstrip())
+        lines.append("")
+
+    for block in blocks:
+        width = max(visible_len(s) for s in block)
+        if row and row_width + gap + width > MAX_WIDTH:
+            flush()
+            row, row_width = [], 0
+        row_width += (gap if row else 0) + width
+        row.append(block)
+    flush()
+    if lines:
+        lines.pop()
+    return lines
