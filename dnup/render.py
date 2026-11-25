@@ -11,6 +11,12 @@ RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
 DIM = "\x1b[2m"
 INVERT = "\x1b[7m"
+ALT_SCREEN_ON = "\x1b[?1049h"
+ALT_SCREEN_OFF = "\x1b[?1049l"
+# Home cursor and erase in-place (ED 0) instead of ED 2 (\x1b[2J), which
+# scrolls the viewport into scrollback on Windows ConPTY / some terminals;
+# follow with ED 3 (\x1b[3J) as a fallback if alt-screen isn't supported.
+CLEAR = "\x1b[H\x1b[J\x1b[3J"
 
 # Indexed by card value - 1.
 COLORS = [
@@ -122,6 +128,19 @@ class Painter:
             out.append("your hand")
             out += self.card_rows(game.hands[viewer], numbered=True)
             out.append("")
+        elif viewer is None or viewer in game.finished:
+            hand_blocks = []
+            for p in game.order:
+                if not game.hands[p]:
+                    continue
+                head = game.names[p]
+                if p == game.active and not game.round_over:
+                    head = self.style(f"{head} ◂", BOLD)
+                hand_blocks.append([head, *self.card_rows(game.hands[p])])
+            if hand_blocks:
+                out.append(self.style("spectating — all hands", DIM))
+                out += layout(hand_blocks)
+                out.append("")
         return "\n".join(out) + "\n"
 
 

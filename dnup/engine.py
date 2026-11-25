@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import random
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -12,19 +13,26 @@ TOKENS_TO_WIN = 4
 ROUNDS_TO_WIN_2P = 2
 MIN_PLAYERS, MAX_PLAYERS = 2, 5
 
-# The official card list is not published. This deck matches everything the rulebook
-# shows: 40 cards with values 1-10, each value printed on 8 card faces, eight cards per
-# player at every player count, the starred 1/5 in the base set, and every card that
-# appears in the rulebook examples.
+# Official 40-card deck grouped by setup symbol (3-, 4-, and 5-dot markers):
+#   2 players: 26 cards (13 each) — no setup symbol
+#   3 players: 30 cards (10 each) — add 3-dot cards
+#   4 players: 36 cards (9 each)  — add 4-dot cards
+#   5 players: 40 cards (8 each)  — add 5-dot cards
+# Some value pairs appear twice across the deck; only the single 1/5 card is starred.
 DECK: dict[int, list[tuple[int, int]]] = {
-    # No setup symbol, used at every player count.
+    # No setup symbol, used at every player count (26 cards).
     2: [
-        (1, 5), (1, 6), (2, 4), (2, 7), (3, 8), (3, 10), (5, 7), (8, 9),
-        (1, 8), (2, 3), (2, 10), (4, 6), (4, 9), (5, 6), (5, 10), (7, 9),
+        (1, 5), (1, 6), (1, 6), (1, 7), (1, 7), (1, 8), (1, 9),
+        (2, 4), (2, 4), (2, 5), (2, 5), (2, 6), (2, 9), (2, 10),
+        (3, 4), (3, 5), (3, 6), (3, 7), (3, 8), (3, 9),
+        (4, 6), (4, 7), (4, 8), (5, 7), (5, 8), (6, 7),
     ],
-    3: [(1, 7), (1, 10), (2, 5), (3, 4), (3, 6), (6, 8), (7, 8), (9, 10)],
-    4: [(1, 9), (2, 8), (3, 9), (4, 7), (4, 10), (5, 8), (6, 7), (6, 10)],
-    5: [(1, 3), (1, 4), (2, 6), (2, 9), (3, 7), (4, 5), (5, 9), (8, 10)],
+    # 3-dot setup symbol (4 cards).
+    3: [(1, 10), (2, 8), (3, 6), (4, 5)],
+    # 4-dot setup symbol (6 cards).
+    4: [(1, 8), (1, 9), (2, 6), (2, 7), (3, 4), (3, 5)],
+    # 5-dot setup symbol (4 cards).
+    5: [(3, 10), (4, 9), (5, 8), (6, 7)],
 }
 STAR = frozenset((1, 5))
 
@@ -246,7 +254,7 @@ class Game:
             case Play(cards):
                 if not cards:
                     raise Illegal("play no cards")
-                if len(set(cards)) != len(cards) or any(c not in hand for c in cards):
+                if not (Counter(cards) <= Counter(hand)):
                     raise Illegal("play cards not in hand")
                 value = cards[0].top
                 if any(c.top != value for c in cards):
@@ -312,7 +320,7 @@ class Game:
             if a.cards and a.owner != self.active:
                 actions.append(Take(a.label))
                 actions += [Add(a.label, c) for c in hand if c.top == a.value]
-        return [a for a in actions if self.is_legal(a)]
+        return [a for a in dict.fromkeys(actions) if self.is_legal(a)]
 
     # Applying actions
 

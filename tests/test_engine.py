@@ -37,17 +37,39 @@ def setup(n, hands, sets=None, active=0, slot=0):
     return g
 
 
-@pytest.mark.parametrize("n,size", [(2, 16), (3, 24), (4, 32), (5, 40)])
-def test_deck_sizes(n, size):
+@pytest.mark.parametrize("n,size,per", [(2, 26, 13), (3, 30, 10), (4, 36, 9), (5, 40, 8)])
+def test_deck_sizes(n, size, per):
     deck = deck_for(n)
-    assert len(deck) == size == 8 * n
-    assert len(set(map(frozenset, deck))) == size
-    assert STAR in map(frozenset, deck)
+    assert len(deck) == size == per * n
+    assert all(1 <= a < b <= 10 for a, b in deck)
+    assert sum(frozenset(pair) == STAR for pair in deck) == 1
 
 
-def test_full_deck_uses_every_value_eight_times():
-    faces = Counter(v for pair in deck_for(5) for v in pair)
-    assert faces == {v: 8 for v in range(1, 11)}
+def test_deck_value_distribution():
+    expected = {
+        2: {1: 7, 2: 7, 3: 6, 4: 6, 5: 6, 6: 6, 7: 6, 8: 4, 9: 3, 10: 1},
+        3: {1: 8, 2: 8, 3: 7, 4: 7, 5: 7, 6: 7, 7: 6, 8: 5, 9: 3, 10: 2},
+        4: {1: 10, 2: 10, 3: 9, 4: 8, 5: 8, 6: 8, 7: 7, 8: 6, 9: 4, 10: 2},
+        5: {1: 10, 2: 10, 3: 10, 4: 9, 5: 9, 6: 9, 7: 8, 8: 7, 9: 5, 10: 3},
+    }
+    for n, counts in expected.items():
+        faces = Counter(v for pair in deck_for(n) for v in pair)
+        assert faces == counts
+
+
+def test_duplicate_cards_in_hand_can_be_played_together():
+    g = setup(3, [[C(1, 7), C(1, 7), C(4, 6)], [C(9, 9)], [C(9, 9)]], {"B": [C(1, 6)]})
+    pair = Play((C(1, 7), C(1, 7)))
+    assert g.is_legal(pair)
+    assert not g.is_legal(Play((C(1, 7), C(1, 7), C(1, 7))))
+    assert parse("play 1 2", g) == pair
+    assert parse("add b", g) == Add("B", C(1, 7))
+    legal = g.legal_actions()
+    assert len(legal) == len(set(legal))
+    assert pair in legal
+    g.apply(pair)
+    assert g.area("A").cards == [C(1, 7), C(1, 7)]
+    assert g.hands[0] == [C(4, 6)]
 
 
 def test_rulebook_play_example():
@@ -263,6 +285,31 @@ def test_inline_cards_show_full_card_and_colors():
     assert Painter(color=True).cards_inline([C(1, 5)]) in round_msg
 
 
+def test_finished_player_spectates_all_hands():
+    g = setup(
+        3,
+        [[C(9, 1)], [C(2, 3), C(4, 7)], [C(6, 5), C(8, 10)]],
+        active=0,
+    )
+    g.apply(Play((C(9, 1),)))
+    g.begin_turn()
+    assert g.finished == [0] and g.active == 1
+
+    painter = Painter(color=False)
+    # Finished player (p0) spectates and sees both remaining players' hands.
+    spec_board = painter.board(g, viewer=0)
+    assert "spectating — all hands" in spec_board
+    assert "p1 ◂" in spec_board and "p2" in spec_board
+    assert "│2 │4" in spec_board and "│6 │8" in spec_board
+
+    # Still-active player (p1) only sees their own hand, not p2's.
+    active_board = painter.board(g, viewer=1)
+    assert "spectating" not in active_board
+    assert "your hand" in active_board
+    assert "│2 │4" in active_board
+    assert "│6 │8" not in active_board
+
+
 def test_parse_commands():
     g = setup(3, [[C(1, 2), C(3, 4), C(3, 5), C(7, 1)], [C(9, 9)], [C(9, 9)]],
               {"B": [C(3, 9)]})
@@ -271,6 +318,10 @@ def test_parse_commands():
     assert parse("add b 2", g) == Add("B", C(3, 4))
     assert parse("take", g) == Take("B")
     assert parse("rotate", g) == Rotate()
+    assert parse("undo", g) == "undo"
+    assert parse("u", g) == "undo"
+    with pytest.raises(Illegal):
+        parse("undo 1", g)
     with pytest.raises(Illegal):
         parse("add", g)
     with pytest.raises(Illegal):
@@ -297,7 +348,7 @@ def test_bots_finish_games(n):
             while not g.round_over:
                 g.begin_turn()
                 g.apply(bot.choose(g, rng))
-                table_invariants(g, 8 * n)
+                table_invariants(g, len(deck_for(n)))
                 turns += 1
                 assert turns < 5000, "bots are stuck"
         assert g.tokens[g.winner] >= g.target

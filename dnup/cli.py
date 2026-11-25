@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from . import bot
 from .engine import MAX_PLAYERS, MIN_PLAYERS, Action, Add, Game, Illegal, Play, Rotate, Take
-from .render import BOLD, COLORS, Painter
+from .render import ALT_SCREEN_OFF, ALT_SCREEN_ON, BOLD, CLEAR, COLORS, Painter
 
 BOT_NAMES = ["Ada", "Basil", "Cleo", "Dex", "Echo", "Fig"]
 MAX_NAME = 16
@@ -26,6 +26,7 @@ commands (cards are numbered as shown above your hand, sets by their letter):
   add B 2        add card 2 to the set labelled B
   take B         take the set labelled B into your hand, rotating it
   rotate         rotate every card in your hand
+  undo           request to undo the last move (all players must agree)
   board          show the table again
   help           show this help
 the letter or card can be left out of add and take when there is only one choice.
@@ -195,6 +196,57 @@ class SocketSeat(Seat):
         except OSError:
             self._mark_disconnected(gen)
 
+    @staticmethod
+    def _pop_line(buf: bytearray) -> str:
+        nl = buf.index(b"\n")
+        line = bytes(buf[:nl])
+        del buf[: nl + 1]
+        return line.decode("utf-8", errors="replace").rstrip("\r")
+
+    def socket_and_gen(self) -> tuple[socket.socket | None, int]:
+        with self._lock:
+            return self.conn, self._generation
+
+    def has_line(self) -> bool:
+        with self._lock:
+            return b"\n" in self._buf
+
+    def try_read_line(self, expected_gen: int | None = None) -> str | None:
+        with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                raise Reconnected
+            conn = self.conn
+            gen = self._generation
+            buf = self._buf
+            if conn is None:
+                raise Disconnected(gen)
+            if b"\n" in buf:
+                return self._pop_line(buf)
+        flags = getattr(socket, "MSG_DONTWAIT", 0)
+        try:
+            chunk = conn.recv(4096, flags)
+        except BlockingIOError:
+            return None
+        except OSError:
+            with self._lock:
+                if self._generation != gen:
+                    raise Reconnected from None
+            self._mark_disconnected(gen)
+            raise Disconnected(gen) from None
+        if not chunk:
+            with self._lock:
+                if self._generation != gen:
+                    raise Reconnected
+            self._mark_disconnected(gen)
+            raise Disconnected(gen)
+        with self._lock:
+            if self._generation != gen:
+                raise Reconnected
+            buf += chunk
+            if b"\n" in buf:
+                return self._pop_line(buf)
+        return None
+
     def ask(self, prompt: str, expected_gen: int | None = None) -> str:
         with self._lock:
             if expected_gen is not None and self._generation != expected_gen:
@@ -217,10 +269,7 @@ class SocketSeat(Seat):
                     raise Reconnected from None
             self._mark_disconnected(gen)
             raise Disconnected(gen) from None
-        nl = buf.index(b"\n")
-        line = bytes(buf[:nl])
-        del buf[: nl + 1]
-        return line.decode("utf-8", errors="replace").rstrip("\r")
+        return self._pop_line(buf)
 
     def wait_reconnect(self, after_gen: int) -> None:
         while True:
@@ -281,6 +330,10 @@ def parse(line: str, game: Game) -> Action | str:
         return "help"
     if verb in ("board", "b", "look"):
         return "board"
+    if verb in ("undo", "u"):
+        if args:
+            raise Illegal("undo takes no arguments")
+        return "undo"
     if verb in ("rotate", "r", "flip"):
         if args:
             raise Illegal("rotate takes no arguments")
@@ -327,11 +380,31 @@ def parse(line: str, game: Game) -> Action | str:
         matching = [i for i, c in enumerate(hand) if c.top == target.value]
         if not matching:
             raise Illegal(f"you have no card of value {target.value}")
-        if len(matching) > 1:
+        if len({hand[i] for i in matching}) > 1:
             raise Illegal(f"which card? {' or '.join(str(i + 1) for i in matching)}")
         return Add(target.label, hand[matching[0]])
 
     raise Illegal(f"unknown command {verb!r}, try 'help'")
+
+
+@dataclass
+class _Snapshot:
+    game: Game
+    rng_state: object
+    banner: list[str]
+    last_events: dict[int, list[str]]
+    turn_discards: list[str]
+    last_actor: int | None
+    summary: str = ""
+    bot_moves: int = 0
+
+    @property
+    def description(self) -> str:
+        if self.bot_moves == 1:
+            return f"{self.summary} + 1 bot move"
+        if self.bot_moves > 1:
+            return f"{self.summary} + {self.bot_moves} bot moves"
+        return self.summary
 
 
 class Match:
@@ -344,11 +417,38 @@ class Match:
         self._lock = threading.Lock()
         self._turn_seat: Seat | None = None
         self._waiting_for: Seat | None = None
+        self._voting = False
         self._closed = False
+        self._banner: list[str] = []
+        self._last_events: dict[int, list[str]] = {}
+        self._turn_discards: list[str] = []
+        self._last_actor: int | None = None
+        self._history: list[_Snapshot] = []
 
     @property
     def humans(self) -> list[tuple[int, Seat]]:
         return [(i, s) for i, s in enumerate(self.seats) if not s.is_bot]
+
+    def _snapshot(self) -> _Snapshot:
+        return _Snapshot(
+            game=self.game.clone(),
+            rng_state=self.rng.getstate(),
+            banner=list(self._banner),
+            last_events={p: list(evs) for p, evs in self._last_events.items()},
+            turn_discards=list(self._turn_discards),
+            last_actor=self._last_actor,
+        )
+
+    def _restore(self, snap: _Snapshot) -> None:
+        g = snap.game
+        g.fmt = self.painter.cards_inline
+        g.rng = self.rng
+        self.game = g
+        self.rng.setstate(snap.rng_state)
+        self._banner = list(snap.banner)
+        self._last_events = {p: list(evs) for p, evs in snap.last_events.items()}
+        self._turn_discards = list(snap.turn_discards)
+        self._last_actor = snap.last_actor
 
     def broadcast(self, lines: Sequence[str] | str) -> None:
         text = lines if isinstance(lines, str) else "".join(f"{line}\n" for line in lines)
@@ -356,11 +456,30 @@ class Match:
             for s in self.seats:
                 s.send(text)
 
-    def show_board(self) -> None:
+    def _recent_lines(self) -> list[str]:
+        lines = list(self._banner)
+        for p, evs in self._last_events.items():
+            if p != self.game.active:
+                lines.extend(evs)
+        lines.extend(self._turn_discards)
+        return lines
+
+    def _screen(self, viewer: int, note: str | None = None) -> str:
+        parts = [CLEAR]
+        if note:
+            parts.append(f"{note}\n")
+        recent = self._recent_lines()
+        if recent:
+            parts.append("".join(f"{line}\n" for line in recent))
+        if self.game.round and not self.game.round_over:
+            parts.append(self.painter.board(self.game, viewer))
+        return "".join(parts)
+
+    def show_screen(self, status: str | None = None, note: str | None = None) -> None:
         with self._lock:
-            boards = [(s, self.painter.board(self.game, i)) for i, s in self.humans]
-        for s, text in boards:
-            s.send(text)
+            screens = [(s, self._screen(i, note=note)) for i, s in self.humans]
+        for s, text in screens:
+            s.send(text + (f"{status}\n" if status else ""))
 
     def close(self) -> None:
         with self._lock:
@@ -389,20 +508,19 @@ class Match:
             if self._closed:
                 return False
             is_turn = self._turn_seat is seat
-            parts = [f"reconnected as {seat.name}!\n"]
             if not is_turn:
-                if self.game.round and not self.game.round_over:
-                    parts.append(self.painter.board(self.game, idx))
-                if self._waiting_for is not None:
-                    parts.append(f"waiting for {self._waiting_for.name} to reconnect...\n")
-                elif self._turn_seat is not None:
-                    parts.append(f"{self._turn_seat.name} is playing{self._where()}...\n")
-            conn.settimeout(5.0)
-            try:
-                conn.sendall("".join(parts).encode("utf-8"))
-            except OSError:
-                _close_quietly(conn)
-                return True
+                parts = [self._screen(idx, note=f"reconnected as {seat.name}!")]
+                if not self._voting:
+                    if self._waiting_for is not None:
+                        parts.append(f"waiting for {self._waiting_for.name} to reconnect...\n")
+                    elif self._turn_seat is not None:
+                        parts.append(f"{self._turn_seat.name} is playing{self._where()}...\n")
+                conn.settimeout(5.0)
+                try:
+                    conn.sendall("".join(parts).encode("utf-8"))
+                except OSError:
+                    _close_quietly(conn)
+                    return True
             seat.attach(conn, buf)
             others = [s for _, s in self.humans if s is not seat]
 
@@ -414,30 +532,73 @@ class Match:
 
     def run(self) -> int:
         game = self.game
+        prev_round_end: list[str] = []
         while not game.game_over:
             with self._lock:
                 round_msgs = game.new_round()
-            header = round_msgs[0].replace("★", self.painter.style("★", COLORS[6], BOLD))
-            self.broadcast(["", self.painter.style(header, BOLD), *round_msgs[1:]])
+                header = round_msgs[0].replace("★", self.painter.style("★", COLORS[6], BOLD))
+                self._banner = [*prev_round_end, self.painter.style(header, BOLD), *round_msgs[1:]]
+                self._last_events.clear()
+                self._turn_discards = []
+                self._last_actor = None
+                self._history.clear()
+                prev_round_end = []
+            restored_note: str | None = None
             while not game.round_over:
                 with self._lock:
-                    msgs = game.begin_turn()
-                    seat = self.seats[game.active]
-                self.broadcast(msgs)
+                    if restored_note is None:
+                        self._turn_discards = game.begin_turn()
+                    actor = game.active
+                    seat = self.seats[actor]
+                note = restored_note
+                restored_note = None
                 if seat.is_bot:
                     if self.delay:
+                        self.show_screen(status=f"{seat.name} is playing{self._where()}...")
                         time.sleep(self.delay)
                     with self._lock:
                         action = bot.choose(game, self.rng)
                 else:
-                    action = self.human_turn(seat)
+                    with self._lock:
+                        snap = self._snapshot()
+                    result = self.human_turn(seat, note=note)
+                    if result == "undo":
+                        with self._lock:
+                            undone = self._history.pop()
+                            self._restore(undone)
+                            game = self.game
+                        restored_note = f"undid: {undone.description}"
+                        continue
+                    assert not isinstance(result, str)
+                    action = result
                 with self._lock:
                     applied = game.apply(action)
-                self.broadcast(applied)
-            self.broadcast(self.standings())
+                    if seat.is_bot:
+                        if self._history:
+                            self._history[-1].bot_moves += 1
+                    else:
+                        snap.summary = applied[0] if applied else f"{seat.name}'s move"
+                        self._history.append(snap)
+                    self._banner = []
+                    if game.round_over:
+                        prev_round_end = list(applied)
+                    elif self._last_actor == actor:
+                        self._last_events[actor].extend(applied)
+                    else:
+                        self._last_events.pop(actor, None)
+                        self._last_events[actor] = list(applied)
+                    self._last_actor = actor
+                    self._turn_discards = []
 
         winner = game.names[game.winner]
-        self.broadcast(["", self.painter.style(f"winner: {winner}", BOLD), ""])
+        end_lines = [
+            *prev_round_end,
+            *self.standings(),
+            "",
+            self.painter.style(f"winner: {winner}", BOLD),
+            "",
+        ]
+        self.broadcast(CLEAR + "".join(f"{line}\n" for line in end_lines))
         return game.winner
 
     def standings(self) -> list[str]:
@@ -456,29 +617,251 @@ class Match:
     def _prompt_turn(self, seat: Seat) -> None:
         seat.send(f"your turn{self._where()}: play, add, take or rotate ('help' for details)\n")
 
-    def human_turn(self, seat: Seat) -> Action:
+    def _send_turn_screen(self, seat: Seat, note: str | None = None) -> None:
+        with self._lock:
+            text = self._screen(self.game.active, note=note)
+        seat.send(text)
+        self._prompt_turn(seat)
+
+    def _read_any_human(
+        self, active_seat: SocketSeat, active_gen: int, send_prompt: bool
+    ) -> tuple[SocketSeat, str]:
+        others = [s for _, s in self.humans if s is not active_seat and isinstance(s, SocketSeat)]
+        if send_prompt:
+            conn, gen = active_seat.socket_and_gen()
+            if gen != active_gen:
+                raise Reconnected
+            if conn is None:
+                raise Disconnected(active_gen)
+            try:
+                conn.sendall(b"> ")
+            except OSError:
+                if active_seat.generation != active_gen:
+                    raise Reconnected from None
+                active_seat._mark_disconnected(active_gen)
+                raise Disconnected(active_gen) from None
+
+        while True:
+            if self._closed:
+                raise Disconnected(active_gen)
+            conn, gen = active_seat.socket_and_gen()
+            if gen != active_gen:
+                raise Reconnected
+            if conn is None:
+                raise Disconnected(active_gen)
+            if active_seat.has_line():
+                line = active_seat.try_read_line(active_gen)
+                if line is not None:
+                    return active_seat, line
+
+            watch: list[tuple[socket.socket, SocketSeat]] = []
+            if conn.fileno() >= 0:
+                watch.append((conn, active_seat))
+
+            for s in others:
+                if s.has_line():
+                    try:
+                        line = s.try_read_line()
+                    except (Disconnected, Reconnected):
+                        continue
+                    if line is not None:
+                        return s, line
+                s_conn, _ = s.socket_and_gen()
+                if s_conn is not None and s_conn.fileno() >= 0:
+                    watch.append((s_conn, s))
+
+            if not watch:
+                time.sleep(0.05)
+                continue
+            try:
+                readable, _, _ = select.select([c for c, _ in watch], [], [], 0.2)
+            except (ValueError, OSError):
+                continue
+
+            sock_to_seat = dict(watch)
+            for sock in readable:
+                s = sock_to_seat[sock]
+                if s is active_seat:
+                    line = active_seat.try_read_line(active_gen)
+                    if line is not None:
+                        return active_seat, line
+                else:
+                    try:
+                        line = s.try_read_line()
+                    except (Disconnected, Reconnected):
+                        continue
+                    if line is not None:
+                        return s, line
+
+    def _vote_undo(self, requester: Seat, active_seat: Seat) -> str:
+        """Run a unanimous undo vote. Returns 'agreed', 'declined', or 'not_started'."""
+        if not self._history:
+            requester.send("nothing to undo\n")
+            return "not_started"
+        summary = self._history[-1].description
+        pending = [s for _, s in self.humans if s is not requester]
+        if not pending:
+            return "agreed"
+
+        for s in pending:
+            if isinstance(s, SocketSeat) and not s.is_connected():
+                requester.send(f"cannot undo while {s.name} is disconnected\n")
+                return "not_started"
+
+        prompt = f"{requester.name} wants to undo ({summary}). agree? [y/n] "
+        requester.send(
+            f"undo requested ({summary}) — waiting for {', '.join(s.name for s in pending)} to vote...\n"
+        )
+        with self._lock:
+            self._voting = True
+        try:
+            if not all(isinstance(s, SocketSeat) for s in pending):
+                for s in pending:
+                    while True:
+                        try:
+                            ans = s.ask(f"\n{prompt}").strip().lower()
+                        except Disconnected:
+                            self.broadcast(f"{s.name} disconnected — undo cancelled\n")
+                            return "declined"
+                        if ans in ("y", "yes"):
+                            self.broadcast(f"{s.name} agreed to undo\n")
+                            break
+                        if ans in ("n", "no"):
+                            self.broadcast(f"{s.name} declined undo — continuing\n")
+                            return "declined"
+                        s.send("please answer 'y' or 'n': ")
+                return "agreed"
+
+            voters: list[SocketSeat] = [s for s in pending if isinstance(s, SocketSeat)]
+            voter_gens: dict[SocketSeat, int] = {}
+            for s in voters:
+                voter_gens[s] = s.generation
+                s.send(f"\n{prompt}")
+
+            while voters:
+                if self._closed:
+                    raise Disconnected
+                watch: list[tuple[socket.socket, SocketSeat]] = []
+                for s in list(voters):
+                    conn, gen = s.socket_and_gen()
+                    if gen != voter_gens[s]:
+                        voter_gens[s] = gen
+                        self._reprompt_voter(s, active_seat, prompt)
+                        conn, gen = s.socket_and_gen()
+                    if conn is None:
+                        self.broadcast(f"{s.name} disconnected — undo cancelled\n")
+                        return "declined"
+                    if s.has_line():
+                        decision = self._poll_voter(s, voter_gens, active_seat, prompt)
+                        if decision is False:
+                            return "declined"
+                        if decision is True:
+                            voters.remove(s)
+                            if not voters:
+                                return "agreed"
+                        continue
+                    if conn.fileno() >= 0:
+                        watch.append((conn, s))
+
+                if not voters:
+                    return "agreed"
+                if not watch:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    readable, _, _ = select.select([c for c, _ in watch], [], [], 0.2)
+                except (ValueError, OSError):
+                    continue
+
+                sock_to_voter = dict(watch)
+                for sock in readable:
+                    s = sock_to_voter[sock]
+                    if s not in voters:
+                        continue
+                    decision = self._poll_voter(s, voter_gens, active_seat, prompt)
+                    if decision is False:
+                        return "declined"
+                    if decision is True:
+                        voters.remove(s)
+                        if not voters:
+                            return "agreed"
+            return "agreed"
+        finally:
+            with self._lock:
+                self._voting = False
+
+    def _reprompt_voter(self, voter: SocketSeat, active_seat: Seat, prompt: str) -> None:
+        if voter is active_seat:
+            print(f"{voter.name} reconnected", file=sys.stderr)
+            for _, other in self.humans:
+                if other is not voter:
+                    other.send(f"{voter.name} reconnected\n")
+            with self._lock:
+                text = self._screen(self.game.active, note=f"reconnected as {voter.name}!")
+            voter.send(text + prompt)
+        else:
+            voter.send(prompt)
+
+    def _poll_voter(
+        self,
+        voter: SocketSeat,
+        voter_gens: dict[SocketSeat, int],
+        active_seat: Seat,
+        prompt: str,
+    ) -> bool | None:
+        """Read one line from a voter. Returns True=agreed, False=cancelled, None=keep waiting."""
+        try:
+            line = voter.try_read_line(voter_gens[voter])
+        except Reconnected:
+            voter_gens[voter] = voter.generation
+            self._reprompt_voter(voter, active_seat, prompt)
+            return None
+        except Disconnected:
+            self.broadcast(f"{voter.name} disconnected — undo cancelled\n")
+            return False
+        if line is None:
+            return None
+        ans = line.strip().lower()
+        if ans in ("y", "yes"):
+            self.broadcast(f"{voter.name} agreed to undo\n")
+            return True
+        if ans in ("n", "no"):
+            self.broadcast(f"{voter.name} declined undo — continuing\n")
+            return False
+        voter.send("please answer 'y' or 'n': ")
+        return None
+
+    def human_turn(self, seat: Seat, note: str | None = None) -> Action | str:
         game = self.game
         others = [s for _, s in self.humans if s is not seat]
+        all_sockets = len(self.humans) > 1 and all(isinstance(s, SocketSeat) for _, s in self.humans)
         where = self._where()
         with self._lock:
             self._turn_seat = seat
             gen = seat.generation
         try:
-            self.show_board()
+            self.show_screen(note=note)
             for s in others:
                 s.send(f"{seat.name} is playing{where}...\n")
             self._prompt_turn(seat)
 
+            need_prompt = True
             while True:
                 try:
-                    line = seat.ask("> ", expected_gen=gen)
+                    if all_sockets and isinstance(seat, SocketSeat):
+                        speaker, line = self._read_any_human(seat, gen, send_prompt=need_prompt)
+                        need_prompt = speaker is seat
+                    else:
+                        speaker = seat
+                        line = seat.ask("> ", expected_gen=gen)
+                        need_prompt = True
                 except Reconnected:
                     gen = seat.generation
                     print(f"{seat.name} reconnected", file=sys.stderr)
                     for s in others:
                         s.send(f"{seat.name} reconnected\n")
-                    seat.send(self.painter.board(game, game.active))
-                    self._prompt_turn(seat)
+                    self._send_turn_screen(seat, note=f"reconnected as {seat.name}!")
+                    need_prompt = True
                     continue
                 except Disconnected as e:
                     if not seat.can_reconnect or self._closed:
@@ -497,8 +880,38 @@ class Match:
                     print(f"{seat.name} reconnected", file=sys.stderr)
                     for s in others:
                         s.send(f"{seat.name} reconnected\n")
-                    seat.send(self.painter.board(game, game.active))
-                    self._prompt_turn(seat)
+                    self._send_turn_screen(seat, note=f"reconnected as {seat.name}!")
+                    need_prompt = True
+                    continue
+
+                if speaker is not seat:
+                    tokens = line.split()
+                    if not tokens:
+                        continue
+                    verb = tokens[0].lower()
+                    if verb in ("undo", "u"):
+                        if len(tokens) > 1:
+                            speaker.send("illegal action: undo takes no arguments\n")
+                            continue
+                        outcome = self._vote_undo(speaker, seat)
+                        if outcome == "agreed":
+                            return "undo"
+                        if outcome == "declined":
+                            if seat.generation != gen:
+                                gen = seat.generation
+                                self._send_turn_screen(seat)
+                            need_prompt = True
+                    elif verb in ("help", "h", "?"):
+                        speaker.send(HELP)
+                    elif verb in ("board", "b", "look"):
+                        idx = self.seats.index(speaker)
+                        with self._lock:
+                            text = self._screen(idx)
+                        speaker.send(text + f"{seat.name} is playing{where}...\n")
+                    else:
+                        speaker.send(
+                            f"not your turn — {seat.name} is playing (type 'undo' to request an undo)\n"
+                        )
                     continue
 
                 try:
@@ -507,8 +920,17 @@ class Match:
                         seat.send(HELP)
                         continue
                     if action == "board":
-                        seat.send(self.painter.board(game, game.active))
+                        self._send_turn_screen(seat)
                         continue
+                    if action == "undo":
+                        outcome = self._vote_undo(seat, seat)
+                        if outcome == "agreed":
+                            return "undo"
+                        if seat.generation != gen:
+                            gen = seat.generation
+                            self._send_turn_screen(seat)
+                        continue
+                    assert not isinstance(action, str)
                     game.validate(action)
                 except Illegal as e:
                     seat.send(f"illegal action: {e}\n")
@@ -537,13 +959,20 @@ def play_local(args: argparse.Namespace, rng: random.Random, painter: Painter) -
     you = TerminalSeat(unique_name(args.name or os.environ.get("USER", "you"), []))
     seats: list[Seat] = [you] + [BotSeat(n) for n in bot_names([you.name], args.players - 1)]
     rng.shuffle(seats)
-    you.send(
-        f"dnup: {', '.join(s.name for s in seats)}. type 'help' on your turn for the commands.\n"
-    )
-    while True:
-        Match(seats, rng, painter, args.delay).run()
-        if you.ask("play again? [y/N] ").strip().lower() not in ("y", "yes"):
-            return
+    tty = sys.stdout.isatty()
+    if tty:
+        you.send(ALT_SCREEN_ON + CLEAR)
+    try:
+        you.send(
+            f"dnup: {', '.join(s.name for s in seats)}. type 'help' on your turn for the commands.\n"
+        )
+        while True:
+            Match(seats, rng, painter, args.delay).run()
+            if you.ask("play again? [y/N] ").strip().lower() not in ("y", "yes"):
+                return
+    finally:
+        if tty:
+            you.send(ALT_SCREEN_OFF)
 
 
 @dataclass

@@ -8,7 +8,7 @@ import asyncssh
 
 from dnup import bot
 from dnup.cli import Server
-from dnup.render import Painter
+from dnup.render import ALT_SCREEN_OFF, ALT_SCREEN_ON, CLEAR, Painter
 from dnup.ssh import SSHTransport, load_or_create_host_key
 
 
@@ -203,13 +203,16 @@ def test_host_key_persists(tmp_path: Path):
 
 def test_ssh_pty_line_editor_and_ctrl_c():
     with ServerFixture(seed=0) as srv:
-        # PTY mode supports backspace editing and Ctrl-C disconnect.
+        # PTY mode enters alternate screen (no scrollback), supports backspace editing,
+        # and restores the normal screen on Ctrl-C disconnect.
         c = srv.connect(username="kris", term_type="xterm")
-        c.read_until("name [kris]: ")
+        banner = c.read_until("name [kris]: ")
+        assert ALT_SCREEN_ON in banner
         c.send("alix\x7fce\r")
         c.read_until("welcome, alice!")
         c.read_until("lobby> ")
         c.send("\x03")
+        c.read_until(ALT_SCREEN_OFF)
         c.expect_eof()
 
 
@@ -297,8 +300,13 @@ def test_rematch_after_game_ends():
                 idx = hand.index(action.card) + 1
                 alice.send(f"add {action.label} {idx}\n")
             else:
-                idxs = " ".join(str(hand.index(c) + 1) for c in action.cards)
-                alice.send(f"play {idxs}\n")
+                used: set[int] = set()
+                chosen = []
+                for c in action.cards:
+                    idx = next(i for i, hc in enumerate(hand) if hc == c and i not in used)
+                    used.add(idx)
+                    chosen.append(str(idx + 1))
+                alice.send(f"play {' '.join(chosen)}\n")
 
         alice.send("start\n")
         alice.read_until("dnup game #1:")
@@ -326,7 +334,65 @@ def test_bots_and_unbot_in_room():
         alice.read_until("dnup game #1:")
         alice.read_until("> ")
         alice.send("rotate\n")
-        alice.read_until("alice rotates their whole hand")
+        screen = alice.read_until("> ")
+        assert CLEAR in screen
+        assert "Ada " in screen and "Basil " in screen
+        assert "alice rotates their whole hand" not in screen
+
+
+def test_screen_clears_history_and_shows_only_other_players_last_turn():
+    with ServerFixture(seed=11) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+        bob = srv.login("bob")
+        bob.send("join 1\n")
+        bob.read_until("room #1> ")
+        cleo = srv.login("cleo")
+        cleo.send("join 1\n")
+        cleo.read_until("room #1> ")
+        alice.send("start\n")
+
+        clients = {"alice": alice, "bob": bob, "cleo": cleo}
+        for c in clients.values():
+            c.read_until("dnup game #1:")
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        game = room.match.game
+
+        # Wait for round 1 turn 1 prompt on the starter.
+        p1 = game.names[game.active]
+        for name, c in clients.items():
+            if name == p1:
+                s = c.read_until("> ")
+            else:
+                s = c.read_until(f"{p1} is playing...")
+            assert CLEAR in s
+
+        # Turn 1: p1 rotates -> on Turn 2 (p2), only p1's last event is shown.
+        clients[p1].send("rotate\n")
+        p2 = game.names[game.order[(game.order.index(game.names.index(p1)) + 1) % 3]]
+        s2 = clients[p2].read_until("> ")
+        assert CLEAR in s2
+        assert f"{p1} rotates their whole hand" in s2
+        assert f"{p2} rotates" not in s2
+
+        # Turn 2: p2 rotates -> on Turn 3 (p3), p1 and p2's last events are shown.
+        clients[p2].send("rotate\n")
+        p3 = game.names[game.order[(game.order.index(game.names.index(p2)) + 1) % 3]]
+        s3 = clients[p3].read_until("> ")
+        assert CLEAR in s3
+        assert f"{p1} rotates their whole hand" in s3
+        assert f"{p2} rotates their whole hand" in s3
+
+        # Turn 3: p3 rotates -> back to Turn 4 (p1): p1's old turn is excluded, only p2 & p3 shown!
+        clients[p3].send("rotate\n")
+        s4 = clients[p1].read_until("> ")
+        assert CLEAR in s4
+        visible_s4 = s4.rsplit(CLEAR, 1)[-1]
+        assert f"{p1} rotates their whole hand" not in visible_s4
+        assert f"{p2} rotates their whole hand" in visible_s4
+        assert f"{p3} rotates their whole hand" in visible_s4
 
 
 def test_reconnect_on_own_turn_with_default_enter():
@@ -452,3 +518,178 @@ def test_open_room_disconnect_and_leave():
         cleo.read_until("left game #2.")
         cleo.read_until("lobby> ")
         bob.read_until("cleo left")
+
+
+def test_undo_requires_unanimous_vote_three_players():
+    with ServerFixture(seed=12) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+        bob = srv.login("bob")
+        bob.send("join 1\n")
+        bob.read_until("room #1> ")
+        cleo = srv.login("cleo")
+        cleo.send("join 1\n")
+        cleo.read_until("room #1> ")
+        alice.send("start\n")
+
+        clients = {"alice": alice, "bob": bob, "cleo": cleo}
+        for c in clients.values():
+            c.read_until("dnup game #1:")
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        game = room.match.game
+
+        p1 = game.names[game.active]
+        p1_idx = game.active
+        order_pos = game.order.index(p1_idx)
+        p2 = game.names[game.order[(order_pos + 1) % 3]]
+        p3 = game.names[game.order[(order_pos + 2) % 3]]
+
+        for name, c in clients.items():
+            if name == p1:
+                c.read_until("> ")
+            else:
+                c.read_until(f"{p1} is playing...")
+
+        # Nothing to undo at start of round.
+        clients[p1].send("undo\n")
+        clients[p1].read_until("nothing to undo")
+        clients[p1].read_until("> ")
+
+        orig_hand = list(game.hands[p1_idx])
+
+        # p1 plays card 1; now it's p2's turn.
+        clients[p1].send("play 1\n")
+        clients[p2].read_until("> ")
+        clients[p1].read_until(f"{p2} is playing...")
+        clients[p3].read_until(f"{p2} is playing...")
+        assert len(game.hands[p1_idx]) == len(orig_hand) - 1
+
+        # Non-active player (p1) requests undo; p3 says yes, p2 says no -> cancelled.
+        clients[p1].send("undo\n")
+        clients[p1].read_until("waiting for")
+        clients[p2].read_until(f"{p1} wants to undo")
+        clients[p2].read_until("agree? [y/n] ")
+        clients[p3].read_until(f"{p1} wants to undo")
+        clients[p3].read_until("agree? [y/n] ")
+
+        clients[p3].send("y\n")
+        clients[p1].read_until(f"{p3} agreed to undo")
+        clients[p2].send("n\n")
+        for c in clients.values():
+            c.read_until(f"{p2} declined undo")
+        clients[p2].read_until("> ")
+        assert len(game.hands[p1_idx]) == len(orig_hand) - 1
+
+        # Now active player (p2) requests undo; p1 gives invalid input then 'y', p3 says 'yes' -> agreed!
+        clients[p2].send("undo\n")
+        clients[p1].read_until("agree? [y/n] ")
+        clients[p3].read_until("agree? [y/n] ")
+
+        clients[p1].send("maybe\n")
+        clients[p1].read_until("please answer 'y' or 'n': ")
+        clients[p1].send("y\n")
+        clients[p3].send("yes\n")
+
+        # Reverted back to p1's exact turn and hand.
+        screen = clients[p1].read_until("> ")
+        assert "undid:" in screen
+        clients[p2].read_until(f"{p1} is playing...")
+        clients[p3].read_until(f"{p1} is playing...")
+
+        game = room.match.game
+        assert game.active == p1_idx
+        assert list(game.hands[p1_idx]) == orig_hand
+        assert all(not a.cards for a in game.areas)
+
+        # p1 can now make a different move cleanly.
+        clients[p1].send("rotate\n")
+        clients[p2].read_until(f"{p1} rotates their whole hand")
+        clients[p2].read_until("> ")
+
+
+def test_undo_single_human_with_bot_and_multi_step_two_player():
+    # 1 human + 1 bot -> undo succeeds immediately and reverts intervening bot move too.
+    with ServerFixture(seed=13) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+        alice.send("bot\n")
+        alice.read_until("room #1> ")
+        alice.send("start\n")
+        alice.read_until("dnup game #1:")
+        alice.read_until("> ")
+
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        g = room.match.game
+        alice_idx = g.active
+        orig_hand = list(g.hands[alice_idx])
+        orig_slot = g.slot
+
+        # Turn 1 (alice area 1) -> bot moves -> Turn 2 (alice area 2).
+        alice.send("play 1\n")
+        alice.read_until("> ")
+        hand_before_turn2 = list(room.match.game.hands[alice_idx])
+        slot_before_turn2 = room.match.game.slot
+
+        # Turn 2 (alice area 2) -> bot moves -> Turn 3 (alice area 1).
+        alice.send("rotate\n")
+        alice.read_until("> ")
+
+        # First undo reverts alice's second move back to hand_before_turn2.
+        alice.send("undo\n")
+        out = alice.read_until("> ")
+        assert "undid:" in out
+        assert list(room.match.game.hands[alice_idx]) == hand_before_turn2
+        assert room.match.game.slot == slot_before_turn2
+
+        # Second undo reverts alice's first move AND the bot's intervening moves back to orig_hand.
+        alice.send("undo\n")
+        out2 = alice.read_until("> ")
+        assert "undid:" in out2
+        assert "bot move" in out or "bot move" in out2
+        assert list(room.match.game.hands[alice_idx]) == orig_hand
+        assert room.match.game.slot == orig_slot
+
+        # Third undo has nothing left to undo.
+        alice.send("undo\n")
+        alice.read_until("nothing to undo")
+        alice.read_until("> ")
+
+
+def test_undo_cancelled_if_voter_disconnects():
+    with ServerFixture(seed=14) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+
+        # p1 rotates -> it becomes p2's turn.
+        p1.send("rotate\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing")
+
+        # p2 requests undo -> p1 gets vote prompt, then disconnects -> undo cancelled!
+        p2.send("undo\n")
+        p1.read_until("agree? [y/n] ")
+        p1.close()
+        p2.read_until(f"{p1_name} disconnected — undo cancelled")
+        p2.read_until("> ")
+
+        # Requesting undo while p1 is still disconnected fails immediately.
+        p2.send("undo\n")
+        p2.read_until(f"cannot undo while {p1_name} is disconnected")
+        p2.read_until("> ")
+
+        # p1 reconnects -> now undo vote succeeds!
+        p1_re = srv.connect(username=p1_name)
+        p1_re.read_until(f"name [{p1_name}]: ")
+        p1_re.send("\n")
+        p1_re.read_until(f"{p2_name} is playing")
+        p2.read_until(f"{p1_name} reconnected")
+
+        p2.send("undo\n")
+        p1_re.read_until("agree? [y/n] ")
+        p1_re.send("y\n")
+        out = p1_re.read_until("> ")
+        assert "undid:" in out
+        p2.read_until(f"{p1_name} is playing")

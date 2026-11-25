@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 import asyncssh
 
+from .render import ALT_SCREEN_OFF, ALT_SCREEN_ON, CLEAR
+
 if TYPE_CHECKING:
     from .cli import Server
 
@@ -138,6 +140,13 @@ class SSHTransport:
         peer = process.get_extra_info("peername") or ("?", 0)
         addr = (str(peer[0]), int(peer[1])) if len(peer) >= 2 else ("?", 0)
         ssh_user = (process.get_extra_info("username") or "").strip()
+        has_pty = process.get_terminal_type() is not None
+        if has_pty:
+            try:
+                process.stdout.write(ALT_SCREEN_ON + CLEAR)
+                await process.stdout.drain()
+            except (asyncssh.Error, OSError):
+                return
 
         app_sock, bridge_sock = socket.socketpair()
         bridge_sock.setblocking(False)
@@ -202,5 +211,11 @@ class SSHTransport:
                 bridge_sock.close()
             except OSError:
                 pass
+            if has_pty and not process.is_closing():
+                try:
+                    process.stdout.write(ALT_SCREEN_OFF)
+                    await process.stdout.drain()
+                except (asyncssh.Error, OSError):
+                    pass
             if not process.is_closing():
                 process.exit(0)
