@@ -173,7 +173,7 @@ class Game:
         self._started = False
         self.starter = next(p for p, h in enumerate(self.hands) if any(c.star for c in h))
 
-        msg = f"round {self.round}: {self.names[self.starter]} holds the ★ 1/5 and starts"
+        msg = f"round {self.round}: {self.names[self.starter]} holds the ★ {self.fmt([Card(1, 5)])} and starts"
         if self.two_player:
             start_area = self.area_of(self.starter, 1)
             msg += f" with a single turn in {self.slot_desc(start_area)}"

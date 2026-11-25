@@ -3,6 +3,7 @@ name = "dnup"
 version = "0.1.0"
 description = "The dnup card game in your terminal"
 requires-python = ">=3.10"
+dependencies = ["asyncssh"]
 
 [project.scripts]
 dnup = "dnup.cli:main"

@@ -1,4 +1,4 @@
-"""Command line front end: play locally against bots, or host a game over TCP."""
+"""Command line front end: play locally against bots, or host games over SSH."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from . import bot
 from .engine import MAX_PLAYERS, MIN_PLAYERS, Action, Add, Game, Illegal, Play, Rotate, Take
-from .render import BOLD, Painter
+from .render import BOLD, COLORS, Painter
 
 BOT_NAMES = ["Ada", "Basil", "Cleo", "Dex", "Echo", "Fig"]
 MAX_NAME = 16
@@ -417,7 +417,8 @@ class Match:
         while not game.game_over:
             with self._lock:
                 round_msgs = game.new_round()
-            self.broadcast(["", self.painter.style(round_msgs[0], BOLD), *round_msgs[1:]])
+            header = round_msgs[0].replace("★", self.painter.style("★", COLORS[6], BOLD))
+            self.broadcast(["", self.painter.style(header, BOLD), *round_msgs[1:]])
             while not game.round_over:
                 with self._lock:
                     msgs = game.begin_turn()
@@ -551,6 +552,7 @@ class LobbyClient:
     addr: tuple[str, int]
     buf: bytearray = field(default_factory=bytearray)
     name: str = ""
+    default_name: str = ""
     room: Room | None = None
     default_reconnect: tuple[Room, SocketSeat] | None = None
 
@@ -582,10 +584,10 @@ class Room:
 class Server:
     def __init__(
         self,
-        listener: socket.socket,
         rng: random.Random,
         painter: Painter,
         delay: float,
+        listener: socket.socket | None = None,
     ):
         self.listener = listener
         self.rng = rng
@@ -596,10 +598,24 @@ class Server:
         self._next_room_id = 1
         self._lock = threading.Lock()
         self._closed = False
+        self._incoming: list[tuple[socket.socket, tuple[str, int], str]] = []
         self._finished: list[tuple[Room, list[tuple[str, socket.socket, bytearray]]]] = []
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
+
+    def add_connection(
+        self,
+        conn: socket.socket,
+        addr: tuple[str, int],
+        default_name: str = "",
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                _close_quietly(conn)
+                return
+            self._incoming.append((conn, addr, default_name))
+        self._wake()
 
     def _wake(self) -> None:
         try:
@@ -671,6 +687,8 @@ class Server:
         if not client.name:
             if client.default_reconnect is not None:
                 return f"name [{client.default_reconnect[1].name}]: "
+            if client.default_name:
+                return f"name [{client.default_name}]: "
             return "name: "
         if client.room is not None:
             return f"room #{client.room.id}> "
@@ -703,28 +721,57 @@ class Server:
                 print(f"closed empty game #{room.id}", file=sys.stderr)
         _close_quietly(client.conn)
 
+    def _register_client(
+        self,
+        conn: socket.socket,
+        addr: tuple[str, int],
+        default_name: str = "",
+    ) -> None:
+        print(f"connected client at {addr[0]}:{addr[1]}", file=sys.stderr)
+        _enable_keepalive(conn)
+        default_name = default_name.strip()[:MAX_NAME]
+        client = LobbyClient(conn, addr, default_name=default_name)
+        disconnected = self._disconnected_seats()
+        matching_disc = (
+            [(r, s) for r, s in disconnected if s.name.lower() == default_name.lower()]
+            if default_name
+            else []
+        )
+        if len(matching_disc) == 1:
+            room, seat = matching_disc[0]
+            client.default_reconnect = (room, seat)
+            if len(disconnected) == 1:
+                header = f"welcome to dnup! ({seat.name} disconnected from game #{room.id})"
+            else:
+                who = ", ".join(f"{s.name} (#{r.id})" for r, s in disconnected)
+                header = f"welcome to dnup! (disconnected: {who})"
+        elif len(disconnected) == 1:
+            room, seat = disconnected[0]
+            client.default_reconnect = (room, seat)
+            header = f"welcome to dnup! ({seat.name} disconnected from game #{room.id})"
+        elif disconnected:
+            who = ", ".join(f"{seat.name} (#{room.id})" for room, seat in disconnected)
+            header = f"welcome to dnup! (disconnected: {who})"
+        else:
+            header = "welcome to dnup!"
+        if not client.send(f"{header}\n{self._prompt(client)}"):
+            _close_quietly(conn)
+            return
+        self.clients[conn] = client
+
     def _accept_client(self) -> None:
+        assert self.listener is not None
         try:
             conn, addr = self.listener.accept()
         except OSError:
             return
-        print(f"connected client at {addr[0]}:{addr[1]}", file=sys.stderr)
-        _enable_keepalive(conn)
-        client = LobbyClient(conn, addr)
-        disconnected = self._disconnected_seats()
-        if len(disconnected) == 1:
-            room, seat = disconnected[0]
-            client.default_reconnect = (room, seat)
-            greeting = f"welcome to dnup! ({seat.name} disconnected from game #{room.id})\nname [{seat.name}]: "
-        elif disconnected:
-            who = ", ".join(f"{seat.name} (#{room.id})" for room, seat in disconnected)
-            greeting = f"welcome to dnup! (disconnected: {who})\nname: "
-        else:
-            greeting = "welcome to dnup!\nname: "
-        if not client.send(greeting):
-            _close_quietly(conn)
-            return
-        self.clients[conn] = client
+        self._register_client(conn, addr)
+
+    def _drain_incoming(self) -> None:
+        with self._lock:
+            incoming, self._incoming = self._incoming, []
+        for conn, addr, default_name in incoming:
+            self._register_client(conn, addr, default_name)
 
     def _reattach_client(self, client: LobbyClient, room: Room, seat: SocketSeat) -> bool:
         match = room.match
@@ -749,7 +796,7 @@ class Server:
             return
 
         client.default_reconnect = None
-        name = (choice or "player")[:MAX_NAME]
+        name = (choice or client.default_name or "player")[:MAX_NAME]
 
         # Auto-reconnect if there is a unique disconnected seat with this name.
         matches = [
@@ -1054,11 +1101,15 @@ class Server:
                 self._handle_lobby(client, line)
 
     def run(self) -> None:
-        self.listener.settimeout(None)
+        if self.listener is not None:
+            self.listener.settimeout(None)
         try:
             while not self._is_closed():
+                self._drain_incoming()
                 self._drain_finished()
-                watch: list[socket.socket] = [self.listener, self._wake_r, *self.clients.keys()]
+                watch: list[socket.socket] = [self._wake_r, *self.clients.keys()]
+                if self.listener is not None:
+                    watch.append(self.listener)
                 readable, _, _ = select.select(watch, [], [], 0.5)
                 for sock in readable:
                     if sock is self._wake_r:
@@ -1067,7 +1118,7 @@ class Server:
                         except OSError:
                             pass
                         continue
-                    if sock is self.listener:
+                    if self.listener is not None and sock is self.listener:
                         self._accept_client()
                         continue
                     client = self.clients.get(sock)
@@ -1085,7 +1136,11 @@ class Server:
         finally:
             with self._lock:
                 self._closed = True
-            _close_quietly(self.listener)
+                incoming, self._incoming = self._incoming, []
+            for conn, _, _ in incoming:
+                _close_quietly(conn)
+            if self.listener is not None:
+                _close_quietly(self.listener)
             _close_quietly(self._wake_r)
             _close_quietly(self._wake_w)
             for client in list(self.clients.values()):
@@ -1102,10 +1157,23 @@ class Server:
 
 
 def serve(args: argparse.Namespace, rng: random.Random, painter: Painter) -> None:
+    from .ssh import SSHTransport, load_or_create_host_key
+
     host, _, port = args.serve.rpartition(":")
-    listener = socket.create_server((host or "0.0.0.0", int(port)))
-    print(f"listening on {host or '0.0.0.0'}:{port}", file=sys.stderr)
-    Server(listener, rng, painter, args.delay).run()
+    bind_host = host or "0.0.0.0"
+    host_key = load_or_create_host_key(args.host_key)
+    server = Server(rng, painter, args.delay)
+    transport = SSHTransport(server, bind_host, int(port), host_key)
+    transport.start()
+    print(
+        f"listening for SSH on {bind_host}:{transport.bound_port} "
+        f"(connect with: ssh <host> -p {transport.bound_port})",
+        file=sys.stderr,
+    )
+    try:
+        server.run()
+    finally:
+        transport.close()
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1121,7 +1189,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--name", help="your name in a local game")
     ap.add_argument(
         "--serve", metavar="HOST:PORT",
-        help="host a multi-game network server; players join with e.g. `nc HOST PORT`",
+        help="host a multi-game SSH server; players join with e.g. `ssh HOST -p PORT`",
+    )
+    ap.add_argument(
+        "--host-key", metavar="PATH",
+        help="SSH host private key path (auto-generated in ~/.config/dnup/host_key if omitted)",
     )
     ap.add_argument("--seed", type=int, help="random seed")
     ap.add_argument(

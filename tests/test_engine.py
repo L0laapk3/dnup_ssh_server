@@ -258,6 +258,10 @@ def test_inline_cards_show_full_card_and_colors():
     assert "6/4" in msgs[0]
     assert "4/7" in msgs[1] and "7/4" in msgs[1]
 
+    colored_game = Game(["alice", "bob"], random.Random(0), Painter(color=True).cards_inline)
+    round_msg = colored_game.new_round()[0]
+    assert Painter(color=True).cards_inline([C(1, 5)]) in round_msg
+
 
 def test_parse_commands():
     g = setup(3, [[C(1, 2), C(3, 4), C(3, 5), C(7, 1)], [C(9, 9)], [C(9, 9)]],

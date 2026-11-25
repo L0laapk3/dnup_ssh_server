@@ -41,7 +41,8 @@ class Painter:
     def style(self, text: str, *codes: str) -> str:
         if not self.color or not codes:
             return text
-        return "".join(codes) + text + RESET
+        prefix = "".join(codes)
+        return prefix + text.replace(RESET, RESET + prefix) + RESET
 
     def value(self, v: int, emphasis: str = BOLD, width: int = 0) -> str:
         return self.style(f"{v:<{width}}", COLORS[v - 1], emphasis)
