@@ -63,14 +63,33 @@ class Painter:
     def cards_inline(self, cards: Sequence[Card]) -> str:
         return " ".join(self.card_inline(c) for c in cards)
 
-    def card_rows(self, cards: Sequence[Card], numbered: bool = False) -> list[str]:
+    def card_rows(
+        self,
+        cards: Sequence[Card],
+        numbered: bool = False,
+        indices: Sequence[int] | None = None,
+        emphasize_bottom: bool = False,
+    ) -> list[str]:
         rows = []
-        if numbered:
+        if indices is not None:
+            rows.append("".join(f" {i:<2}" for i in indices))
+        elif numbered:
             rows.append("".join(f" {i:<2}" for i in range(1, len(cards) + 1)))
+        top_style = DIM if emphasize_bottom else BOLD
+        bottom_style = BOLD if emphasize_bottom else DIM
         rows.append("┌──" * len(cards))
-        rows.append("".join("│" + self.value(c.top, BOLD, 2) for c in cards))
-        rows.append("".join("│" + self.value(c.bottom, DIM, 2) for c in cards))
+        rows.append("".join("│" + self.value(c.top, top_style, 2) for c in cards))
+        rows.append("".join("│" + self.value(c.bottom, bottom_style, 2) for c in cards))
         return rows
+
+    def hand_by_bottom_rows(self, hand: Sequence[Card]) -> list[str]:
+        pairs = sorted(enumerate(hand, 1), key=lambda ic: (ic[1].bottom, ic[1].top))
+        indices = [i for i, _ in pairs]
+        cards = [c for _, c in pairs]
+        return [
+            self.style("sorted by bottom", DIM),
+            *self.card_rows(cards, indices=indices, emphasize_bottom=True),
+        ]
 
     def tokens(self, game: Game, p: int) -> str:
         t = game.tokens[p]
@@ -125,8 +144,11 @@ class Painter:
         out.append("")
 
         if viewer is not None and game.hands[viewer]:
+            hand = game.hands[viewer]
             out.append("your hand")
-            out += self.card_rows(game.hands[viewer], numbered=True)
+            out += self.card_rows(hand, numbered=True)
+            out.append("")
+            out += self.hand_by_bottom_rows(hand)
             out.append("")
         elif viewer is None or viewer in game.finished:
             hand_blocks = []
@@ -136,7 +158,7 @@ class Painter:
                 head = game.names[p]
                 if p == game.active and not game.round_over:
                     head = self.style(f"{head} ◂", BOLD)
-                hand_blocks.append([head, *self.card_rows(game.hands[p])])
+                hand_blocks.append([head, *self.card_rows(game.hands[p], numbered=True)])
             if hand_blocks:
                 out.append(self.style("spectating — all hands", DIM))
                 out += layout(hand_blocks)

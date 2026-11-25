@@ -192,6 +192,52 @@ def test_two_player_own_sets_conflict():
     assert not g.is_legal(Play((C(6, 2),)))
 
 
+def test_two_player_add_and_take_own_other_area():
+    # In 2-player mode, while acting in area 2 [B], you can add to or take from your own area 1 [A].
+    g = setup(
+        2,
+        [[C(5, 7), C(1, 2)], [C(9, 9)]],
+        {"A": [C(5, 4)], "C": [C(3, 6), C(3, 8)]},
+        active=0,
+        slot=1,
+    )
+    add_own = Add("A", C(5, 7))
+    assert g.is_legal(add_own)
+    assert add_own in g.legal_actions()
+    assert parse("add", g) == add_own
+    assert parse("add A 2", g) == add_own
+    msgs = g.apply(add_own)
+    assert "area 1 [A]" in msgs[0]
+    assert [c.top for c in g.area("A").cards] == [5, 5]
+    # Growing area 1 to size 2 of 5s beats opponent's size-2 set of 3s.
+    assert g.area("C").cards == []
+    assert C(6, 3) in g.hands[1] and C(8, 3) in g.hands[1]
+
+    # Blocked if growing your own area would clash with a higher/equal set of the new size.
+    g2 = setup(
+        2,
+        [[C(5, 7), C(1, 2)], [C(9, 9)]],
+        {"A": [C(5, 4)], "C": [C(7, 6), C(7, 8)]},
+        active=0,
+        slot=1,
+    )
+    assert not g2.is_legal(Add("A", C(5, 7)))
+
+    # You can also take from your own other play area, rotating the cards into your hand.
+    g3 = setup(2, [[C(1, 2)], [C(9, 9)]], {"A": [C(5, 4)]}, active=0, slot=1)
+    assert g3.is_legal(Take("A"))
+    assert Take("A") in g3.legal_actions()
+    assert parse("take", g3) == Take("A")
+    g3.apply(Take("A"))
+    assert g3.area("A").cards == []
+    assert C(4, 5) in g3.hands[0]
+
+    # You still cannot add to or take from the active play area itself.
+    g4 = setup(2, [[C(5, 7)], [C(9, 9)]], {"B": [C(5, 4)]}, active=0, slot=1)
+    assert not g4.is_legal(Add("B", C(5, 7)))
+    assert not g4.is_legal(Take("B"))
+
+
 def test_two_player_round_win():
     g = setup(2, [[C(6, 2)], [C(9, 9)]], active=0, slot=1)
     g.apply(Play((C(6, 2),)))
@@ -300,6 +346,7 @@ def test_finished_player_spectates_all_hands():
     spec_board = painter.board(g, viewer=0)
     assert "spectating — all hands" in spec_board
     assert "p1 ◂" in spec_board and "p2" in spec_board
+    assert " 1  2 " in spec_board
     assert "│2 │4" in spec_board and "│6 │8" in spec_board
 
     # Still-active player (p1) only sees their own hand, not p2's.
@@ -320,12 +367,44 @@ def test_parse_commands():
     assert parse("rotate", g) == Rotate()
     assert parse("undo", g) == "undo"
     assert parse("u", g) == "undo"
+    assert parse("clear", g) == "board"
+    assert parse("cls", g) == "board"
+    assert parse("exit", g) == "exit"
+    assert parse("lobby", g) == "exit"
     with pytest.raises(Illegal):
         parse("undo 1", g)
+    with pytest.raises(Illegal):
+        parse("exit 1", g)
+    with pytest.raises(Illegal):
+        parse("sort bottom", g)
     with pytest.raises(Illegal):
         parse("add", g)
     with pytest.raises(Illegal):
         parse("play 9", g)
+    with pytest.raises(Illegal, match="more than once"):
+        parse("play 2 2", g)
+    with pytest.raises(Illegal, match="more than once"):
+        parse("play 2-3 3", g)
+
+
+def test_hand_by_bottom_rendering():
+    hand = [C(1, 9), C(3, 2), C(5, 2), C(7, 4)]
+    g = setup(3, [hand, [C(9, 9)], [C(9, 9)]])
+    board = Painter(color=False).board(g, viewer=0)
+    lines = board.splitlines()
+    idx = lines.index("sorted by bottom")
+    assert lines[idx + 1] == " 2  3  4  1 "
+    assert lines[idx + 2] == "┌──┌──┌──┌──"
+    assert lines[idx + 3] == "│3 │5 │7 │1 "
+    assert lines[idx + 4] == "│2 │2 │4 │9 "
+    # Original hand list is untouched.
+    assert g.hands[0] == [C(1, 9), C(3, 2), C(5, 2), C(7, 4)]
+
+    from dnup.render import BOLD, COLORS, DIM, RESET
+
+    colored = "\n".join(Painter(color=True).hand_by_bottom_rows([C(7, 4)]))
+    assert f"{COLORS[6]}{DIM}7 {RESET}" in colored
+    assert f"{COLORS[3]}{BOLD}4 {RESET}" in colored
 
 
 def table_invariants(g, deck_size):

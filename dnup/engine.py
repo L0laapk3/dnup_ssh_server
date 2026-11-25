@@ -269,7 +269,7 @@ class Game:
                 return clash
 
             case Add(label, card):
-                target = self._opponent_set(label)
+                target = self._target_set(label)
                 if card not in hand:
                     raise Illegal("add a card not in hand")
                 if card.top != target.value:
@@ -284,7 +284,7 @@ class Game:
                 return clash
 
             case Take(label):
-                self._opponent_set(label)
+                self._target_set(label)
                 return None
 
             case Rotate():
@@ -292,14 +292,18 @@ class Game:
 
         raise Illegal("unknown action")
 
-    def _opponent_set(self, label: str) -> Area:
+    def _target_set(self, label: str) -> Area:
         target = self.area(label)
         if target is None:
             raise Illegal(f"no set labelled {label.upper()}")
         if not target.cards:
             raise Illegal(f"there is no set at {target.label}")
-        if target.owner == self.active:
-            raise Illegal("that set is yours; you can only use an opponent's set")
+        if target is self.current_area:
+            raise Illegal(
+                "you cannot use the active play area's own set"
+                if self.two_player
+                else "that set is yours; you can only use an opponent's set"
+            )
         return target
 
     def is_legal(self, action: Action) -> bool:
@@ -317,7 +321,7 @@ class Game:
             for k in range(1, len(group) + 1):
                 actions += [Play(combo) for combo in itertools.combinations(group, k)]
         for a in self.areas:
-            if a.cards and a.owner != self.active:
+            if a.cards and a is not self.current_area:
                 actions.append(Take(a.label))
                 actions += [Add(a.label, c) for c in hand if c.top == a.value]
         return [a for a in dict.fromkeys(actions) if self.is_legal(a)]

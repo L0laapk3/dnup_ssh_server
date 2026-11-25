@@ -8,6 +8,7 @@ import asyncssh
 
 from dnup import bot
 from dnup.cli import Server
+from dnup.engine import Card
 from dnup.render import ALT_SCREEN_OFF, ALT_SCREEN_ON, CLEAR, Painter
 from dnup.ssh import SSHTransport, load_or_create_host_key
 
@@ -325,6 +326,12 @@ def test_bots_and_unbot_in_room():
         alice.read_until("2 bots")
         alice.read_until("room #1> ")
         alice.send("unbot\n")
+        alice.read_until("1 bot")
+        alice.read_until("room #1> ")
+        alice.send("bots 4\n")
+        alice.read_until("4 bots")
+        alice.read_until("room #1> ")
+        alice.send("unbot 3\n")
         alice.read_until("1 bot")
         alice.read_until("room #1> ")
         alice.send("bots 2\n")
@@ -693,3 +700,207 @@ def test_undo_cancelled_if_voter_disconnects():
         out = p1_re.read_until("> ")
         assert "undid:" in out
         p2.read_until(f"{p1_name} is playing")
+
+
+def test_sorted_by_bottom_always_shown_on_board():
+    with ServerFixture(seed=15) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+
+        p1.send("board\n")
+        board1 = p1.read_until("> ")
+        assert "your hand\n" in board1
+        assert "sorted by bottom" in board1
+
+        p2.send("board\n")
+        board2 = p2.read_until(f"{p1_name} is playing")
+        assert "your hand\n" in board2
+        assert "sorted by bottom" in board2
+
+
+def test_two_player_shows_first_move_of_two_slot_turn_in_log():
+    with ServerFixture(seed=16) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+
+        # Starter (p1) plays their single opening slot (area 2).
+        p1.send("rotate\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing (area 1")
+
+        # Opponent (p2) makes their first move (area 1): both players must see it immediately!
+        p2.send("play 1\n")
+        p2_area2 = p2.read_until("> ").rsplit(CLEAR, 1)[-1]
+        p1_watch = p1.read_until(f"{p2_name} is playing (area 2").rsplit(CLEAR, 1)[-1]
+        assert f"{p2_name} plays " in p2_area2
+        assert "in area 1" in p2_area2
+        assert f"{p2_name} plays " in p1_watch
+        assert "in area 1" in p1_watch
+
+        # Opponent (p2) finishes area 2 -> back to p1 (area 1): p1 sees both of p2's moves, not p1's old move.
+        p2.send("rotate\n")
+        p1_turn = p1.read_until("> ").rsplit(CLEAR, 1)[-1]
+        assert f"{p2_name} plays " in p1_turn
+        assert f"{p2_name} rotates their whole hand" in p1_turn
+        assert f"{p1_name} rotates their whole hand" not in p1_turn
+
+
+def test_undo_two_player_undoes_one_or_both_halves():
+    with ServerFixture(seed=17) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+        room = srv.server.rooms[1]
+        assert room.match is not None
+
+        # Starter (p1) plays their single opening move (area 2) -> p2's area 1 turn.
+        p1.send("rotate\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing (area 1")
+
+        p2_idx = room.match.game.active
+        assert room.match.game.slot == 0
+        hand_before_p2 = list(room.match.game.hands[p2_idx])
+
+        # Case 1: p2 plays ONLY area 1 (first half), then undoes on area 2 -> reverts just area 1.
+        p2.send("play 1\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing (area 2")
+        assert room.match.game.active == p2_idx and room.match.game.slot == 1
+        assert len(room.match.game.hands[p2_idx]) == len(hand_before_p2) - 1
+
+        p2.send("undo\n")
+        p1.read_until("agree? [y/n] ")
+        p1.send("y\n")
+        out_one = p2.read_until("> ").rsplit(CLEAR, 1)[-1]
+        p1.read_until(f"{p2_name} is playing (area 1")
+        assert out_one.splitlines()[0].startswith("undid:")
+        assert ";" not in out_one.splitlines()[0]
+        assert room.match.game.active == p2_idx and room.match.game.slot == 0
+        assert list(room.match.game.hands[p2_idx]) == hand_before_p2
+        assert all(not a.cards for a in room.match.game.areas)
+
+        # Case 2: p2 plays BOTH area 1 and area 2 -> now p1's turn -> one undo reverts BOTH halves!
+        p2.send("play 1\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing (area 2")
+        p2.send("rotate\n")
+        p1.read_until("> ")
+        p2.read_until(f"{p1_name} is playing (area 1")
+
+        p2.send("undo\n")
+        vote_prompt = p1.read_until("agree? [y/n] ")
+        assert ";" in vote_prompt
+        p1.send("y\n")
+        out_both = p2.read_until("> ").rsplit(CLEAR, 1)[-1]
+        p1.read_until(f"{p2_name} is playing (area 1")
+        assert out_both.splitlines()[0].startswith("undid:")
+        assert ";" in out_both.splitlines()[0]
+        assert room.match.game.active == p2_idx and room.match.game.slot == 0
+        assert list(room.match.game.hands[p2_idx]) == hand_before_p2
+        assert all(not a.cards for a in room.match.game.areas)
+
+
+def test_clear_alias_and_exit_to_lobby_with_votes():
+    with ServerFixture(seed=18) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+
+        # `clear` redraws the cleared board for both active and waiting players.
+        p1.send("clear\n")
+        cleared1 = p1.read_until("> ")
+        assert CLEAR in cleared1 and "your hand" in cleared1
+
+        p2.send("clear\n")
+        cleared2 = p2.read_until(f"{p1_name} is playing")
+        assert CLEAR in cleared2 and "your hand" in cleared2
+
+        # Waiting player requests `exit`; active player declines -> game continues.
+        p2.send("exit\n")
+        p2.read_until("exit requested — waiting for")
+        p1.read_until(f"{p2_name} wants to exit to the lobby. agree? [y/n] ")
+        p1.send("n\n")
+        p1.read_until(f"{p1_name} declined exit")
+        p1.read_until("> ")
+        p2.read_until(f"{p1_name} declined exit")
+
+        # Active player requests `exit`; waiting player agrees -> both return to main lobby.
+        p1.send("exit\n")
+        p2.read_until(f"{p1_name} wants to exit to the lobby. agree? [y/n] ")
+        p2.send("y\n")
+
+        out1 = p1.read_until("lobby> ")
+        out2 = p2.read_until("lobby> ")
+        assert "returning to lobby" in out1 and "no games yet" in out1
+        assert "returning to lobby" in out2 and "no games yet" in out2
+        assert 1 not in srv.server.rooms
+
+        # Players can immediately create/join a new game from the lobby.
+        p1.send("new\n")
+        p1.read_until("room #2> ")
+
+
+def test_spectator_log_expires_finished_players_move():
+    with ServerFixture(seed=19) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+        bob = srv.login("bob")
+        bob.send("join 1\n")
+        bob.read_until("room #1> ")
+        cleo = srv.login("cleo")
+        cleo.send("join 1\n")
+        cleo.read_until("room #1> ")
+        alice.send("start\n")
+
+        clients = {"alice": alice, "bob": bob, "cleo": cleo}
+        for c in clients.values():
+            c.read_until("dnup game #1:")
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        g = room.match.game
+
+        p1_idx = g.active
+        pos = g.order.index(p1_idx)
+        p1 = g.names[p1_idx]
+        p2 = g.names[g.order[(pos + 1) % 3]]
+        p3 = g.names[g.order[(pos + 2) % 3]]
+
+        for name, c in clients.items():
+            if name == p1:
+                c.read_until("> ")
+            else:
+                c.read_until(f"{p1} is playing...")
+
+        # Give p1 a single card so p1 finishes on Turn 1 and enters spectator mode.
+        with room.match._lock:
+            g.hands[p1_idx] = [Card(9, 1)]
+        clients[p1].send("play 1\n")
+
+        # Turn 2 (p2): p1's finishing move is visible and p1 is spectating with numbered hands.
+        s2_spec = clients[p1].read_until(f"{p2} is playing...").rsplit(CLEAR, 1)[-1]
+        s2_p2 = clients[p2].read_until("> ").rsplit(CLEAR, 1)[-1]
+        clients[p3].read_until(f"{p2} is playing...")
+        assert "played their last card first" in s2_spec
+        assert "spectating — all hands" in s2_spec
+        assert " 1  2 " in s2_spec
+        assert "played their last card first" in s2_p2
+
+        # Turn 3 (p3): p1's finishing move is still visible until p1's skipped turn comes around.
+        clients[p2].send("rotate\n")
+        clients[p1].read_until(f"{p3} is playing...")
+        s3_p3 = clients[p3].read_until("> ").rsplit(CLEAR, 1)[-1]
+        clients[p2].read_until(f"{p3} is playing...")
+        assert "played their last card first" in s3_p3
+
+        # Turn 4 (p2 again — p1 was skipped): p1's old finishing move is expired from the log!
+        clients[p3].send("rotate\n")
+        s4_spec = clients[p1].read_until(f"{p2} is playing...").rsplit(CLEAR, 1)[-1]
+        s4_p2 = clients[p2].read_until("> ").rsplit(CLEAR, 1)[-1]
+        clients[p3].read_until(f"{p2} is playing...")
+        assert "played their last card first" not in s4_spec
+        assert "played their last card first" not in s4_p2
+        assert f"{p3} rotates their whole hand" in s4_spec
+
+        # Turn 5 (p3 again): only p2's turn 4 move (and p1's turn-4 discard), never p1's turn-1 finish.
+        clients[p2].send("rotate\n")
+        s5_spec = clients[p1].read_until(f"{p3} is playing...").rsplit(CLEAR, 1)[-1]
+        s5_p3 = clients[p3].read_until("> ").rsplit(CLEAR, 1)[-1]
+        assert "played their last card first" not in s5_spec
+        assert "played their last card first" not in s5_p3
+        assert f"{p2} rotates their whole hand" in s5_spec
