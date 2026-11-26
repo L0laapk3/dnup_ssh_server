@@ -904,3 +904,208 @@ def test_spectator_log_expires_finished_players_move():
         assert "played their last card first" not in s5_spec
         assert "played their last card first" not in s5_p3
         assert f"{p2} rotates their whole hand" in s5_spec
+
+
+def test_spectate_in_progress_game_live_updates_and_leave():
+    with ServerFixture(seed=20) as srv:
+        p1_name, p1, p2_name, p2 = _start_two_player_game(srv)
+
+        cleo = srv.login("cleo")
+        cleo.send("spectate 1\n")
+        initial = cleo.read_until(f"{p1_name} is playing")
+        assert "spectating game #1" in initial
+        assert "spectating — all hands" in initial
+        assert " 1  2 " in initial
+        p1.read_until("cleo is now spectating")
+        p2.read_until("cleo is now spectating")
+
+        # Active player moves -> spectator gets live update automatically.
+        p1.send("rotate\n")
+        p2.read_until("> ")
+        p1.read_until(f"{p2_name} is playing")
+        live = cleo.read_until(f"{p2_name} is playing").rsplit(CLEAR, 1)[-1]
+        assert f"{p1_name} rotates their whole hand" in live
+        assert "spectating — all hands" in live
+
+        # Spectator does NOT block or vote on undo.
+        p2.send("undo\n")
+        p1.read_until("agree? [y/n] ")
+        p1.send("y\n")
+        p1.read_until("> ")
+        p2.read_until(f"{p1_name} is playing")
+        cleo.read_until(f"{p1_name} is playing")
+
+        # Spectator can redraw with `clear` and leave anytime without affecting players.
+        cleo.send("clear\n")
+        redrawn = cleo.read_until(f"{p1_name} is playing")
+        assert CLEAR in redrawn and "spectating — all hands" in redrawn
+
+        cleo.send("leave\n")
+        left = cleo.read_until("lobby> ")
+        assert "stopped spectating game #1" in left
+        p1.read_until("cleo stopped spectating")
+        p2.read_until("cleo stopped spectating")
+
+        # Re-spectate with no id (auto-picks only game), then players `exit` -> all return to lobby.
+        cleo.send("spectate\n")
+        cleo.read_until(f"{p1_name} is playing")
+        p1.read_until("cleo is now spectating")
+        p2.read_until("cleo is now spectating")
+
+        p1.send("exit\n")
+        p2.read_until("agree? [y/n] ")
+        p2.send("y\n")
+        p1.read_until("lobby> ")
+        p2.read_until("lobby> ")
+        cleo.read_until("lobby> ")
+
+
+def test_spectate_open_room_before_start_and_disconnect():
+    with ServerFixture(seed=21) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+        bob = srv.login("bob")
+        bob.send("join 1\n")
+        bob.read_until("room #1> ")
+        alice.read_until("bob joined")
+
+        cleo = srv.login("cleo")
+        cleo.send("spectate 1\n")
+        out = cleo.read_until("spectating #1> ")
+        assert "1 spectating" in out
+        alice.read_until("cleo is spectating")
+        assert srv.server.rooms[1].total_players == 2
+
+        alice.send("start\n")
+        alice.read_until("dnup game #1:")
+        bob.read_until("dnup game #1:")
+        spec_start = cleo.read_until("spectating — all hands")
+        assert "dnup game #1:" in spec_start
+
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        active_name = room.match.game.names[room.match.game.active]
+        active = alice if active_name == "alice" else bob
+        other = bob if active_name == "alice" else alice
+        active.read_until("> ")
+        other.read_until(f"{active_name} is playing")
+        cleo.read_until(f"{active_name} is playing")
+
+        # Spectator disconnecting announces to players and does NOT pause or disrupt the match.
+        cleo.close()
+        active.read_until("cleo stopped spectating")
+        other.read_until("cleo stopped spectating")
+        active.send("rotate\n")
+        other.read_until("> ")
+
+
+def test_bot_mode_minimal_protocol():
+    with ServerFixture(seed=22) as srv:
+        alice = srv.login("alice")
+        alice.send("new\n")
+        alice.read_until("room #1> ")
+
+        bob = srv.login("bob")
+        bob.send("join 1\n")
+        bob.read_until("room #1> ")
+
+        # Headless bot client (no PTY, e.g. `ssh -T mybot@host`).
+        mybot = srv.connect(username="mybot")
+        welcome = mybot.read_until("name [mybot]: ")
+        assert ALT_SCREEN_ON not in welcome
+        mybot.send("\n")
+        mybot.read_until("lobby> ")
+        mybot.send("join 1\n")
+        mybot.read_until("room #1> ")
+
+        alice.send("start\n")
+        alice.read_until("dnup game #1:")
+        bob.read_until("dnup game #1:")
+
+        room = srv.server.rooms[1]
+        assert room.match is not None
+        g = room.match.game
+        humans = {"alice": alice, "bob": bob}
+
+        def read_bot_block(client: SSHClient) -> list[str]:
+            buf = ""
+            while True:
+                buf += client.read_until("\n")
+                lines = [ln for ln in buf.splitlines() if ln]
+                if lines and lines[-1] in ("turn", "end"):
+                    assert "\x1b" not in buf
+                    assert "your hand" not in buf
+                    assert "is playing" not in buf
+                    assert "> " not in buf
+                    return lines
+
+        # Advance turns until it is mybot's turn, checking each bot state snapshot.
+        while True:
+            active_name = g.names[g.active]
+            block = read_bot_block(mybot)
+            header = block[0].split()
+            assert header == ["state", "3", active_name, g.current_area.label]
+
+            # Players in exact turn order: mybot gets cards, opponents get card counts.
+            player_lines = block[1:4]
+            for line, p in zip(player_lines, g.order):
+                parts = line.split()
+                assert parts[0] == g.names[p]
+                if g.names[p] == "mybot":
+                    expected = [f"{c.top}/{c.bottom}" for c in g.hands[p]]
+                    assert parts[1:] == expected
+                else:
+                    assert parts[1:] == [str(len(g.hands[p]))]
+
+            # Areas and scores lines follow.
+            assert all(ln.startswith("area ") for ln in block[4:7])
+            assert block[7].startswith("scores ")
+
+            if active_name == "mybot":
+                assert block[-1] == "turn"
+                break
+            assert block[-1] == "end"
+            humans[active_name].read_until("> ")
+            humans[active_name].send("rotate\n")
+
+        # Illegal move gets clean `error ...` without frills; valid move succeeds.
+        mybot.send("play 99\n")
+        err = mybot.read_until("\n").strip()
+        assert err.startswith("error ")
+        assert "\x1b" not in err
+
+        mybot.send("play 1\n")
+        next_block = read_bot_block(mybot)
+        assert next_block[-1] == "end"
+        # Played card now appears on mybot's area line.
+        mybot_area = next(ln for ln in next_block if ln.startswith("area ") and " mybot " in ln)
+        assert len(mybot_area.split()) == 4
+
+        # Bot spectator also receives minimal state with ALL players' cards (and no alt-screen even with PTY).
+        specbot = srv.connect(username="SpecBot", term_type="xterm-256color")
+        spec_welcome = specbot.read_until("name [SpecBot]: ")
+        assert ALT_SCREEN_ON not in spec_welcome
+        specbot.send("\n")
+        specbot.read_until("lobby> ")
+        specbot.send("spectate 1\n")
+        specbot.read_until("spectate 1\r\n")
+        spec_block = read_bot_block(specbot)
+        assert spec_block[-1] == "end"
+        for line, p in zip(spec_block[1:4], g.order):
+            parts = line.split()
+            assert parts[1:] == [f"{c.top}/{c.bottom}" for c in g.hands[p]]
+
+        # Vote protocol for bot: receives `vote exit alice`, responds `y`, gets `exited`.
+        alice.send("exit\n")
+        vote_line = mybot.read_until("\n").strip()
+        assert vote_line == "vote exit alice"
+        bob.read_until("agree? [y/n] ")
+        mybot.send("y\n")
+        bob.send("y\n")
+        assert mybot.read_until("exited\n").strip() == "exited"
+        assert specbot.read_until("exited").strip() == "exited"
+        mybot.read_until("lobby> ")
+        alice.read_until("lobby> ")
+        bob.read_until("lobby> ")
+        specbot.read_until("lobby> ")

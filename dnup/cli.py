@@ -37,6 +37,7 @@ LOBBY_HELP = """\
 lobby commands:
   new            create a new game room
   join [id]      join an open game (or rejoin an in-progress game you are in)
+  spectate [id]  spectate any game (open or in progress)
   list           show current games
   help           show this help
   quit           disconnect
@@ -47,6 +48,17 @@ room commands:
   start          start the game (needs 2-5 total players)
   bot [n]        add a bot, or set the number of bots to n
   unbot [n]      remove a bot, or remove n bots
+  who            show players in this room
+  spectate [id]  switch to spectating (this room or another game)
+  leave          return to the main lobby
+  help           show this help
+  quit           disconnect
+"""
+
+SPECTATE_HELP = """\
+spectator commands:
+  board / clear  clear the screen and show the table again
+  play / join    join this room as a player (when not in progress)
   who            show players in this room
   leave          return to the main lobby
   help           show this help
@@ -95,6 +107,10 @@ class Seat:
 
     def __init__(self, name: str):
         self.name = name
+
+    @property
+    def bot_mode(self) -> bool:
+        return not self.is_bot and "bot" in self.name.lower()
 
     def send(self, text: str) -> None:
         pass
@@ -435,6 +451,7 @@ class Match:
         self._turn_discards: list[str] = []
         self._last_actor: int | None = None
         self._history: list[_Snapshot] = []
+        self._spectators: list[LobbyClient] = []
 
     @property
     def humans(self) -> list[tuple[int, Seat]]:
@@ -461,11 +478,132 @@ class Match:
         self._turn_discards = list(snap.turn_discards)
         self._last_actor = snap.last_actor
 
-    def broadcast(self, lines: Sequence[str] | str) -> None:
-        text = lines if isinstance(lines, str) else "".join(f"{line}\n" for line in lines)
-        if text:
-            for s in self.seats:
+    def _send_spectators(self, text: str, include_bots: bool = False) -> None:
+        if not text:
+            return
+        with self._lock:
+            specs = [c for c in self._spectators if include_bots or not c.bot_mode]
+        dead: list[LobbyClient] = []
+        for c in specs:
+            if not c.send(text):
+                dead.append(c)
+        if dead:
+            with self._lock:
+                for c in dead:
+                    if c in self._spectators:
+                        self._spectators.remove(c)
+
+    def _bot_state(self, viewer: int | None, marker: str = "end") -> str:
+        g = self.game
+        active_name = g.names[g.active]
+        active_area = g.current_area.label
+        lines = [f"state {g.n} {active_name} {active_area}"]
+        spectating = viewer is None or viewer in g.finished
+        for p in g.order:
+            hand = g.hands[p]
+            if spectating or p == viewer:
+                if hand:
+                    cards = " ".join(f"{c.top}/{c.bottom}" for c in hand)
+                    lines.append(f"{g.names[p]} {cards}")
+                else:
+                    lines.append(f"{g.names[p]} 0")
+            else:
+                lines.append(f"{g.names[p]} {len(hand)}")
+        for a in g.areas:
+            if a.cards:
+                cards = " ".join(f"{c.top}/{c.bottom}" for c in a.cards)
+                lines.append(f"area {a.label} {g.names[a.owner]} {cards}")
+            else:
+                lines.append(f"area {a.label} {g.names[a.owner]}")
+        scores = " ".join(f"{g.names[p]}:{g.tokens[p]}" for p in g.order)
+        lines.append(f"scores {scores}")
+        lines.append(marker)
+        return "\n".join(lines) + "\n"
+
+    def _spectator_screen_locked(self, note: str | None = None, bot_mode: bool = False) -> str:
+        if bot_mode:
+            if self.game.round and not self.game.round_over:
+                return self._bot_state(None, marker="end")
+            return ""
+        parts = [self._screen(None, note=note)]
+        if self._waiting_for is not None:
+            parts.append(f"waiting for {self._waiting_for.name} to reconnect...\n")
+        elif self._turn_seat is not None:
+            parts.append(f"{self._turn_seat.name} is playing{self._where()}...\n")
+        return "".join(parts)
+
+    def spectator_screen(self, note: str | None = None, bot_mode: bool = False) -> str:
+        with self._lock:
+            return self._spectator_screen_locked(note=note, bot_mode=bot_mode)
+
+    def _announce_spectator(self, text: str, exclude: LobbyClient | None = None) -> None:
+        for _, s in self.humans:
+            if not s.bot_mode:
                 s.send(text)
+        with self._lock:
+            specs = [c for c in self._spectators if c is not exclude and not c.bot_mode]
+        dead: list[LobbyClient] = []
+        for c in specs:
+            if not c.send(text):
+                dead.append(c)
+        if dead:
+            with self._lock:
+                for c in dead:
+                    if c in self._spectators:
+                        self._spectators.remove(c)
+
+    def add_spectator(
+        self, client: LobbyClient, note: str | None = None, announce: bool = False
+    ) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            if client not in self._spectators:
+                self._spectators.append(client)
+            screen = (
+                self._spectator_screen_locked(note=note, bot_mode=client.bot_mode)
+                if note is not None
+                else None
+            )
+        if screen:
+            if not client.send(screen):
+                self.remove_spectator(client)
+                return False
+        if announce:
+            self._announce_spectator(f"{client.name} is now spectating\n", exclude=client)
+        return True
+
+    def remove_spectator(self, client: LobbyClient, announce: bool = False) -> None:
+        with self._lock:
+            removed = client in self._spectators
+            if removed:
+                self._spectators.remove(client)
+            closed = self._closed
+        if removed and announce and not closed:
+            self._announce_spectator(f"{client.name} stopped spectating\n", exclude=client)
+
+    def broadcast(self, lines: Sequence[str] | str, bot_text: str | None = None) -> None:
+        text = lines if isinstance(lines, str) else "".join(f"{line}\n" for line in lines)
+        for s in self.seats:
+            if s.bot_mode:
+                if bot_text:
+                    s.send(bot_text)
+            elif text:
+                s.send(text)
+        if text:
+            self._send_spectators(text, include_bots=False)
+        if bot_text:
+            with self._lock:
+                bot_specs = [c for c in self._spectators if c.bot_mode]
+            dead: list[LobbyClient] = []
+            for c in bot_specs:
+                if not c.send(bot_text):
+                    dead.append(c)
+            if dead:
+                with self._lock:
+                    for c in dead:
+                        if c in self._spectators:
+                            self._spectators.remove(c)
 
     def _expire_skipped(self, prev_active: int) -> None:
         order = self.game.order
@@ -482,7 +620,7 @@ class Match:
         lines.extend(self._turn_discards)
         return lines
 
-    def _screen(self, viewer: int, note: str | None = None) -> str:
+    def _screen(self, viewer: int | None, note: str | None = None) -> str:
         parts = [CLEAR]
         if note:
             parts.append(f"{note}\n")
@@ -494,10 +632,34 @@ class Match:
         return "".join(parts)
 
     def show_screen(self, status: str | None = None, note: str | None = None) -> None:
+        suffix = f"{status}\n" if status else ""
         with self._lock:
-            screens = [(s, self._screen(i, note=note)) for i, s in self.humans]
-        for s, text in screens:
-            s.send(text + (f"{status}\n" if status else ""))
+            human_out: list[tuple[Seat, str]] = []
+            for i, s in self.humans:
+                if s.bot_mode:
+                    marker = "turn" if self._turn_seat is s else "end"
+                    human_out.append((s, self._bot_state(i, marker=marker)))
+                else:
+                    human_out.append((s, self._screen(i, note=note) + suffix))
+            has_normal_specs = any(not c.bot_mode for c in self._spectators)
+            has_bot_specs = any(c.bot_mode for c in self._spectators)
+            spec_screen = (self._screen(None, note=note) + suffix) if has_normal_specs else None
+            bot_spec_screen = self._bot_state(None, marker="end") if has_bot_specs else None
+            bot_specs = [c for c in self._spectators if c.bot_mode] if has_bot_specs else []
+        for s, text in human_out:
+            s.send(text)
+        if spec_screen is not None:
+            self._send_spectators(spec_screen, include_bots=False)
+        if bot_spec_screen is not None:
+            dead: list[LobbyClient] = []
+            for c in bot_specs:
+                if not c.send(bot_spec_screen):
+                    dead.append(c)
+            if dead:
+                with self._lock:
+                    for c in dead:
+                        if c in self._spectators:
+                            self._spectators.remove(c)
 
     def close(self) -> None:
         with self._lock:
@@ -527,25 +689,36 @@ class Match:
                 return False
             is_turn = self._turn_seat is seat
             if not is_turn:
-                parts = [self._screen(idx, note=f"reconnected as {seat.name}!")]
-                if not self._voting:
-                    if self._waiting_for is not None:
-                        parts.append(f"waiting for {self._waiting_for.name} to reconnect...\n")
-                    elif self._turn_seat is not None:
-                        parts.append(f"{self._turn_seat.name} is playing{self._where()}...\n")
-                conn.settimeout(5.0)
-                try:
-                    conn.sendall("".join(parts).encode("utf-8"))
-                except OSError:
-                    _close_quietly(conn)
-                    return True
+                if seat.bot_mode:
+                    payload = (
+                        self._bot_state(idx, marker="end")
+                        if self.game.round and not self.game.round_over
+                        else ""
+                    )
+                else:
+                    parts = [self._screen(idx, note=f"reconnected as {seat.name}!")]
+                    if not self._voting:
+                        if self._waiting_for is not None:
+                            parts.append(f"waiting for {self._waiting_for.name} to reconnect...\n")
+                        elif self._turn_seat is not None:
+                            parts.append(f"{self._turn_seat.name} is playing{self._where()}...\n")
+                    payload = "".join(parts)
+                if payload:
+                    conn.settimeout(5.0)
+                    try:
+                        conn.sendall(payload.encode("utf-8"))
+                    except OSError:
+                        _close_quietly(conn)
+                        return True
             seat.attach(conn, buf)
             others = [s for _, s in self.humans if s is not seat]
 
         if not is_turn:
             print(f"{seat.name} reconnected", file=sys.stderr)
             for s in others:
-                s.send(f"{seat.name} reconnected\n")
+                if not s.bot_mode:
+                    s.send(f"{seat.name} reconnected\n")
+            self._send_spectators(f"{seat.name} reconnected\n")
         return True
 
     def run(self) -> int | None:
@@ -585,7 +758,7 @@ class Match:
                         snap = self._snapshot()
                     result = self.human_turn(seat, note=note)
                     if result == "exit":
-                        self.broadcast(CLEAR + "game ended — returning to lobby.\n")
+                        self.broadcast(CLEAR + "game ended — returning to lobby.\n", bot_text="exited\n")
                         return None
                     if result == "undo":
                         with self._lock:
@@ -633,7 +806,11 @@ class Match:
             self.painter.style(f"winner: {winner}", BOLD),
             "",
         ]
-        self.broadcast(CLEAR + "".join(f"{line}\n" for line in end_lines))
+        bot_scores = " ".join(f"{game.names[p]}:{game.tokens[p]}" for p in game.order)
+        self.broadcast(
+            CLEAR + "".join(f"{line}\n" for line in end_lines),
+            bot_text=f"gameover {winner} {bot_scores}\n",
+        )
         return game.winner
 
     def standings(self) -> list[str]:
@@ -650,11 +827,15 @@ class Match:
         return f" ({self.game.slot_desc(self.game.current_area)})"
 
     def _prompt_turn(self, seat: Seat) -> None:
-        seat.send(f"your turn{self._where()}: play, add, take or rotate ('help' for details)\n")
+        if not seat.bot_mode:
+            seat.send(f"your turn{self._where()}: play, add, take or rotate ('help' for details)\n")
 
     def _send_turn_screen(self, seat: Seat, note: str | None = None) -> None:
         with self._lock:
-            text = self._screen(self.game.active, note=note)
+            if seat.bot_mode:
+                text = self._bot_state(self.game.active, marker="turn")
+            else:
+                text = self._screen(self.game.active, note=note)
         seat.send(text)
         self._prompt_turn(seat)
 
@@ -662,7 +843,7 @@ class Match:
         self, active_seat: SocketSeat, active_gen: int, send_prompt: bool
     ) -> tuple[SocketSeat, str]:
         others = [s for _, s in self.humans if s is not active_seat and isinstance(s, SocketSeat)]
-        if send_prompt:
+        if send_prompt and not active_seat.bot_mode:
             conn, gen = active_seat.socket_and_gen()
             if gen != active_gen:
                 raise Reconnected
@@ -743,14 +924,19 @@ class Match:
 
         for s in pending:
             if isinstance(s, SocketSeat) and not s.is_connected():
-                requester.send(f"cannot {label} while {s.name} is disconnected\n")
+                if requester.bot_mode:
+                    requester.send(f"error cannot {label} while {s.name} is disconnected\n")
+                else:
+                    requester.send(f"cannot {label} while {s.name} is disconnected\n")
                 return "not_started"
 
         desc = f" ({detail})" if detail else ""
         prompt = f"{requester.name} wants to {prompt_action}{desc}. agree? [y/n] "
-        requester.send(
-            f"{label} requested{desc} — waiting for {', '.join(s.name for s in pending)} to vote...\n"
-        )
+        bot_prompt = f"vote {label} {requester.name}\n"
+        if not requester.bot_mode:
+            requester.send(
+                f"{label} requested{desc} — waiting for {', '.join(s.name for s in pending)} to vote...\n"
+            )
         with self._lock:
             self._voting = True
         try:
@@ -758,7 +944,8 @@ class Match:
                 for s in pending:
                     while True:
                         try:
-                            ans = s.ask(f"\n{prompt}").strip().lower()
+                            p_text = bot_prompt if s.bot_mode else f"\n{prompt}"
+                            ans = s.ask(p_text).strip().lower()
                         except Disconnected:
                             self.broadcast(f"{s.name} disconnected — {label} cancelled\n")
                             return "declined"
@@ -768,14 +955,14 @@ class Match:
                         if ans in ("n", "no"):
                             self.broadcast(f"{s.name} declined {label} — continuing\n")
                             return "declined"
-                        s.send("please answer 'y' or 'n': ")
+                        s.send("error answer y or n\n" if s.bot_mode else "please answer 'y' or 'n': ")
                 return "agreed"
 
             voters: list[SocketSeat] = [s for s in pending if isinstance(s, SocketSeat)]
             voter_gens: dict[SocketSeat, int] = {}
             for s in voters:
                 voter_gens[s] = s.generation
-                s.send(f"\n{prompt}")
+                s.send(bot_prompt if s.bot_mode else f"\n{prompt}")
 
             while voters:
                 if self._closed:
@@ -785,13 +972,14 @@ class Match:
                     conn, gen = s.socket_and_gen()
                     if gen != voter_gens[s]:
                         voter_gens[s] = gen
-                        self._reprompt_voter(s, active_seat, prompt)
+                        self._reprompt_voter(s, active_seat, bot_prompt if s.bot_mode else prompt)
                         conn, gen = s.socket_and_gen()
                     if conn is None:
                         self.broadcast(f"{s.name} disconnected — {label} cancelled\n")
                         return "declined"
                     if s.has_line():
-                        decision = self._poll_voter(s, voter_gens, active_seat, prompt, label)
+                        v_prompt = bot_prompt if s.bot_mode else prompt
+                        decision = self._poll_voter(s, voter_gens, active_seat, v_prompt, label)
                         if decision is False:
                             return "declined"
                         if decision is True:
@@ -817,7 +1005,8 @@ class Match:
                     s = sock_to_voter[sock]
                     if s not in voters:
                         continue
-                    decision = self._poll_voter(s, voter_gens, active_seat, prompt, label)
+                    v_prompt = bot_prompt if s.bot_mode else prompt
+                    decision = self._poll_voter(s, voter_gens, active_seat, v_prompt, label)
                     if decision is False:
                         return "declined"
                     if decision is True:
@@ -831,7 +1020,7 @@ class Match:
 
     def _vote_undo(self, requester: Seat, active_seat: Seat) -> str:
         if not self._history:
-            requester.send("nothing to undo\n")
+            requester.send("error nothing to undo\n" if requester.bot_mode else "nothing to undo\n")
             return "not_started"
         return self._vote(requester, active_seat, "undo", "undo", self._history[-1].description)
 
@@ -842,8 +1031,11 @@ class Match:
         if voter is active_seat:
             print(f"{voter.name} reconnected", file=sys.stderr)
             for _, other in self.humans:
-                if other is not voter:
+                if other is not voter and not other.bot_mode:
                     other.send(f"{voter.name} reconnected\n")
+            if voter.bot_mode:
+                voter.send(prompt)
+                return
             with self._lock:
                 text = self._screen(self.game.active, note=f"reconnected as {voter.name}!")
             voter.send(text + prompt)
@@ -877,7 +1069,7 @@ class Match:
         if ans in ("n", "no"):
             self.broadcast(f"{voter.name} declined {label} — continuing\n")
             return False
-        voter.send("please answer 'y' or 'n': ")
+        voter.send("error answer y or n\n" if voter.bot_mode else "please answer 'y' or 'n': ")
         return None
 
     def human_turn(self, seat: Seat, note: str | None = None) -> Action | str:
@@ -891,7 +1083,9 @@ class Match:
         try:
             self.show_screen(note=note)
             for s in others:
-                s.send(f"{seat.name} is playing{where}...\n")
+                if not s.bot_mode:
+                    s.send(f"{seat.name} is playing{where}...\n")
+            self._send_spectators(f"{seat.name} is playing{where}...\n")
             self._prompt_turn(seat)
 
             need_prompt = True
@@ -902,13 +1096,15 @@ class Match:
                         need_prompt = speaker is seat
                     else:
                         speaker = seat
-                        line = seat.ask("> ", expected_gen=gen)
+                        line = seat.ask("" if seat.bot_mode else "> ", expected_gen=gen)
                         need_prompt = True
                 except Reconnected:
                     gen = seat.generation
                     print(f"{seat.name} reconnected", file=sys.stderr)
                     for s in others:
-                        s.send(f"{seat.name} reconnected\n")
+                        if not s.bot_mode:
+                            s.send(f"{seat.name} reconnected\n")
+                    self._send_spectators(f"{seat.name} reconnected\n")
                     self._send_turn_screen(seat, note=f"reconnected as {seat.name}!")
                     need_prompt = True
                     continue
@@ -919,7 +1115,9 @@ class Match:
                         self._waiting_for = seat
                     print(f"{seat.name} disconnected; waiting for them to reconnect", file=sys.stderr)
                     for s in others:
-                        s.send(f"{seat.name} disconnected; waiting for them to reconnect...\n")
+                        if not s.bot_mode:
+                            s.send(f"{seat.name} disconnected; waiting for them to reconnect...\n")
+                    self._send_spectators(f"{seat.name} disconnected; waiting for them to reconnect...\n")
                     try:
                         seat.wait_reconnect(e.generation)
                     finally:
@@ -928,7 +1126,9 @@ class Match:
                     gen = seat.generation
                     print(f"{seat.name} reconnected", file=sys.stderr)
                     for s in others:
-                        s.send(f"{seat.name} reconnected\n")
+                        if not s.bot_mode:
+                            s.send(f"{seat.name} reconnected\n")
+                    self._send_spectators(f"{seat.name} reconnected\n")
                     self._send_turn_screen(seat, note=f"reconnected as {seat.name}!")
                     need_prompt = True
                     continue
@@ -940,7 +1140,11 @@ class Match:
                     verb = tokens[0].lower()
                     if verb in ("undo", "u"):
                         if len(tokens) > 1:
-                            speaker.send("illegal action: undo takes no arguments\n")
+                            speaker.send(
+                                "error undo takes no arguments\n"
+                                if speaker.bot_mode
+                                else "illegal action: undo takes no arguments\n"
+                            )
                             continue
                         outcome = self._vote_undo(speaker, seat)
                         if outcome == "agreed":
@@ -949,10 +1153,16 @@ class Match:
                             if seat.generation != gen:
                                 gen = seat.generation
                                 self._send_turn_screen(seat)
+                            elif seat.bot_mode:
+                                self._send_turn_screen(seat)
                             need_prompt = True
                     elif verb in ("exit", "lobby"):
                         if len(tokens) > 1:
-                            speaker.send("illegal action: exit takes no arguments\n")
+                            speaker.send(
+                                "error exit takes no arguments\n"
+                                if speaker.bot_mode
+                                else "illegal action: exit takes no arguments\n"
+                            )
                             continue
                         outcome = self._vote_exit(speaker, seat)
                         if outcome == "agreed":
@@ -961,24 +1171,34 @@ class Match:
                             if seat.generation != gen:
                                 gen = seat.generation
                                 self._send_turn_screen(seat)
+                            elif seat.bot_mode:
+                                self._send_turn_screen(seat)
                             need_prompt = True
                     elif verb in ("help", "h", "?"):
-                        speaker.send(HELP)
+                        if not speaker.bot_mode:
+                            speaker.send(HELP)
                     elif verb in ("board", "b", "look", "clear", "cls"):
                         idx = self.seats.index(speaker)
                         with self._lock:
-                            text = self._screen(idx)
-                        speaker.send(text + f"{seat.name} is playing{where}...\n")
+                            if speaker.bot_mode:
+                                text = self._bot_state(idx, marker="end")
+                            else:
+                                text = self._screen(idx) + f"{seat.name} is playing{where}...\n"
+                        speaker.send(text)
                     else:
-                        speaker.send(
-                            f"not your turn — {seat.name} is playing (type 'undo' or 'exit' to vote)\n"
-                        )
+                        if speaker.bot_mode:
+                            speaker.send("error not your turn\n")
+                        else:
+                            speaker.send(
+                                f"not your turn — {seat.name} is playing (type 'undo' or 'exit' to vote)\n"
+                            )
                     continue
 
                 try:
                     action = parse(line, game)
                     if action == "help":
-                        seat.send(HELP)
+                        if not seat.bot_mode:
+                            seat.send(HELP)
                         continue
                     if action == "board":
                         self._send_turn_screen(seat)
@@ -990,6 +1210,8 @@ class Match:
                         if seat.generation != gen:
                             gen = seat.generation
                             self._send_turn_screen(seat)
+                        elif outcome == "declined" and seat.bot_mode:
+                            self._send_turn_screen(seat)
                         continue
                     if action == "exit":
                         outcome = self._vote_exit(seat, seat)
@@ -998,11 +1220,16 @@ class Match:
                         if seat.generation != gen:
                             gen = seat.generation
                             self._send_turn_screen(seat)
+                        elif outcome == "declined" and seat.bot_mode:
+                            self._send_turn_screen(seat)
                         continue
                     assert not isinstance(action, str)
                     game.validate(action)
                 except Illegal as e:
-                    seat.send(f"illegal action: {e}\n")
+                    if seat.bot_mode:
+                        seat.send(f"error {e}\n")
+                    else:
+                        seat.send(f"illegal action: {e}\n")
                     continue
                 return action
         finally:
@@ -1053,20 +1280,29 @@ class LobbyClient:
     name: str = ""
     default_name: str = ""
     room: Room | None = None
+    spectating: Room | None = None
     default_reconnect: tuple[Room, SocketSeat] | None = None
+    _send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def bot_mode(self) -> bool:
+        return "bot" in self.name.lower()
 
     def send(self, text: str) -> bool:
-        try:
-            self.conn.sendall(text.encode("utf-8"))
-            return True
-        except OSError:
-            return False
+        data = text.encode("utf-8")
+        with self._send_lock:
+            try:
+                self.conn.sendall(data)
+                return True
+            except OSError:
+                return False
 
 
 class Room:
     def __init__(self, room_id: int):
         self.id = room_id
         self.clients: list[LobbyClient] = []
+        self.spectators: list[LobbyClient] = []
         self.bots: int = 0
         self.match: Match | None = None
         self.thread: threading.Thread | None = None
@@ -1146,17 +1382,19 @@ class Server:
             parts.append(f"{room.bots} bot" + ("s" if room.bots != 1 else ""))
         roster = ", ".join(parts) if parts else "(empty)"
         total = room.total_players
+        spec = f", {len(room.spectators)} spectating" if room.spectators else ""
         if total >= MIN_PLAYERS:
             hint = "ready! type 'start' to begin"
         else:
             hint = f"need at least {MIN_PLAYERS} players (wait for others or type 'bot')"
-        return f"game #{room.id} ({total}/{MAX_PLAYERS}): {roster} — {hint}"
+        return f"game #{room.id} ({total}/{MAX_PLAYERS}{spec}): {roster} — {hint}"
 
     def _games_listing(self) -> str:
         if not self.rooms:
             return "no games yet. type 'new' to create one, or 'help'.\n"
         lines = ["games:"]
         for room in self.rooms.values():
+            spec = f" ({len(room.spectators)} spectating)" if room.spectators else ""
             if room.match is not None:
                 players: list[str] = []
                 for _, seat in room.match.humans:
@@ -1167,19 +1405,21 @@ class Server:
                 for seat in room.match.seats:
                     if seat.is_bot:
                         players.append(f"{seat.name} (bot)")
-                lines.append(f"  #{room.id}  in progress: {', '.join(players)}")
+                lines.append(f"  #{room.id}  in progress: {', '.join(players)}{spec}")
             else:
                 parts = [c.name for c in room.clients]
                 if room.bots:
                     parts.append(f"{room.bots} bot" + ("s" if room.bots != 1 else ""))
-                lines.append(f"  #{room.id}  open ({room.total_players}/{MAX_PLAYERS}): {', '.join(parts)}")
+                lines.append(f"  #{room.id}  open ({room.total_players}/{MAX_PLAYERS}): {', '.join(parts)}{spec}")
         open_rooms = [r for r in self.rooms.values() if not r.is_playing and r.total_players < MAX_PLAYERS]
         if len(open_rooms) == 1:
-            lines.append(f"type 'join' (or 'join {open_rooms[0].id}'), 'new', 'list', or 'help'.")
+            lines.append(
+                f"type 'join' (or 'join {open_rooms[0].id}'), 'spectate [id]', 'new', 'list', or 'help'."
+            )
         elif open_rooms:
-            lines.append("type 'join <id>', 'new', 'list', or 'help'.")
+            lines.append("type 'join <id>', 'spectate <id>', 'new', 'list', or 'help'.")
         else:
-            lines.append("type 'new' to create a game, 'join <id>' to rejoin, 'list', or 'help'.")
+            lines.append("type 'new' to create a game, 'spectate [id]' to watch, 'join <id>' to rejoin, or 'help'.")
         return "\n".join(lines) + "\n"
 
     def _prompt(self, client: LobbyClient) -> str:
@@ -1191,10 +1431,15 @@ class Server:
             return "name: "
         if client.room is not None:
             return f"room #{client.room.id}> "
+        if client.spectating is not None:
+            if client.spectating.is_playing:
+                return ""
+            return f"spectating #{client.spectating.id}> "
         return "lobby> "
 
     def _send_prompt(self, client: LobbyClient) -> None:
-        if not client.send(self._prompt(client)):
+        prompt = self._prompt(client)
+        if prompt and not client.send(prompt):
             self._drop_client(client)
 
     def _broadcast_room(self, room: Room, text: str, exclude: LobbyClient | None = None) -> None:
@@ -1203,10 +1448,38 @@ class Server:
                 continue
             if not other.send(f"\n{text}\nroom #{room.id}> "):
                 self._drop_client(other)
+        if not room.is_playing:
+            for spec in list(room.spectators):
+                if spec is exclude:
+                    continue
+                if not spec.send(f"\n{text}\nspectating #{room.id}> "):
+                    self._drop_client(spec)
+
+    def _close_open_room(self, room: Room) -> None:
+        self.rooms.pop(room.id, None)
+        specs = list(room.spectators)
+        room.spectators.clear()
+        if specs:
+            listing = self._games_listing()
+            for spec in specs:
+                spec.spectating = None
+                if not spec.send(f"\ngame #{room.id} closed (no players left).\n" + listing + "lobby> "):
+                    self._drop_client(spec)
 
     def _drop_client(self, client: LobbyClient) -> None:
         if client.conn in self.clients:
             del self.clients[client.conn]
+        spec_room = client.spectating
+        if spec_room is not None:
+            client.spectating = None
+            if client in spec_room.spectators:
+                spec_room.spectators.remove(client)
+            if spec_room.match is not None:
+                spec_room.match.remove_spectator(client, announce=True)
+            elif spec_room.clients or spec_room.spectators:
+                self._broadcast_room(
+                    spec_room, f"{client.name} stopped spectating {self._room_summary(spec_room)}"
+                )
         room = client.room
         if room is not None:
             client.room = None
@@ -1216,7 +1489,7 @@ class Server:
                 print(f"{client.name} left game #{room.id}", file=sys.stderr)
                 self._broadcast_room(room, f"{client.name} left {self._room_summary(room)}")
             elif not room.is_playing:
-                self.rooms.pop(room.id, None)
+                self._close_open_room(room)
                 print(f"closed empty game #{room.id}", file=sys.stderr)
         _close_quietly(client.conn)
 
@@ -1326,7 +1599,7 @@ class Server:
                 None,
             )
             if seat is None:
-                client.send(f"game #{room.id} is already in progress\n")
+                client.send(f"game #{room.id} is already in progress (type 'spectate {room.id}' to watch)\n")
                 self._send_prompt(client)
                 return
             if self._reattach_client(client, room, seat):
@@ -1353,6 +1626,59 @@ class Server:
         self._broadcast_room(room, f"{client.name} joined {summary}", exclude=client)
         client.send(f"joined {summary}\ncommands: start, bot [n], unbot, who, leave, quit, help\n")
         self._send_prompt(client)
+
+    def _spectate_room(self, client: LobbyClient, room: Room) -> None:
+        if room.is_playing:
+            assert room.match is not None
+            note = f"spectating game #{room.id} (type 'leave' to return to lobby, 'help' for commands)"
+            if not room.match.add_spectator(client, note=note, announce=True):
+                client.send(f"game #{room.id} just finished\n")
+                self._send_prompt(client)
+                return
+            if client not in room.spectators:
+                room.spectators.append(client)
+            client.spectating = room
+            print(f"{client.name} spectating game #{room.id}", file=sys.stderr)
+            return
+
+        if client not in room.spectators:
+            room.spectators.append(client)
+        client.spectating = room
+        summary = self._room_summary(room)
+        print(f"{client.name} spectating open game #{room.id}", file=sys.stderr)
+        self._broadcast_room(room, f"{client.name} is spectating {summary}", exclude=client)
+        client.send(
+            f"spectating {summary}\n"
+            "commands: play, who, leave, quit, help\n"
+        )
+        self._send_prompt(client)
+
+    def _resolve_spectate_target(self, client: LobbyClient, args: list[str]) -> Room | None:
+        if args:
+            raw_id = args[0].lstrip("#")
+            if not raw_id.isdigit():
+                client.send(f"invalid game id {args[0]!r}\n")
+                self._send_prompt(client)
+                return None
+            room = self.rooms.get(int(raw_id))
+            if room is None:
+                client.send(f"no game #{raw_id}\n")
+                self._send_prompt(client)
+                return None
+            return room
+
+        if len(self.rooms) == 1:
+            return next(iter(self.rooms.values()))
+        playing = [r for r in self.rooms.values() if r.is_playing]
+        if len(playing) == 1:
+            return playing[0]
+        if not self.rooms:
+            client.send("no games to spectate. type 'new' to create one.\n")
+            self._send_prompt(client)
+            return None
+        client.send("which game? e.g. 'spectate 1'\n" + self._games_listing())
+        self._send_prompt(client)
+        return None
 
     def _handle_lobby(self, client: LobbyClient, raw: str) -> None:
         tokens = raw.split()
@@ -1385,6 +1711,11 @@ class Server:
                 "commands: start, bot [n], unbot, who, leave, quit, help\n"
             )
             self._send_prompt(client)
+            return
+        if cmd in ("spectate", "spec", "watch", "w"):
+            target = self._resolve_spectate_target(client, args)
+            if target is not None:
+                self._spectate_room(client, target)
             return
         if cmd.isdigit():
             args = [cmd]
@@ -1450,6 +1781,8 @@ class Server:
         match_rng = random.Random(self.rng.randrange(1 << 64))
         match_rng.shuffle(seats)
         match = Match(seats, match_rng, self.painter, self.delay)
+        for spec in list(room.spectators):
+            match.add_spectator(spec)
         room.match = match
         thread = threading.Thread(
             target=self._run_room_match,
@@ -1490,6 +1823,14 @@ class Server:
             room.thread = None
             if not returning:
                 self.rooms.pop(room.id, None)
+                specs = list(room.spectators)
+                room.spectators.clear()
+                if specs:
+                    listing = self._games_listing()
+                    for spec in specs:
+                        spec.spectating = None
+                        if not spec.send(f"game #{room.id} ended.\n" + listing + "lobby> "):
+                            self._drop_client(spec)
                 print(f"game #{room.id} finished with no players remaining", file=sys.stderr)
                 continue
             if to_lobby:
@@ -1501,6 +1842,11 @@ class Server:
                     c = LobbyClient(conn, ("", 0), buf=buf, name=name, room=None)
                     self.clients[conn] = c
                     returned.append(c)
+                specs = list(room.spectators)
+                room.spectators.clear()
+                for spec in specs:
+                    spec.spectating = None
+                    returned.append(spec)
                 listing = self._games_listing()
                 for c in returned:
                     if not c.send(listing + "lobby> "):
@@ -1526,6 +1872,15 @@ class Server:
                     self._drop_client(c)
                 elif b"\n" in c.buf:
                     self._process_lines(c)
+            for spec in list(room.spectators):
+                if not spec.send(
+                    f"game #{room.id} finished — spectating {summary}\n"
+                    "type 'play' to join next game, 'leave' for lobby, or 'quit'.\n"
+                    f"spectating #{room.id}> "
+                ):
+                    self._drop_client(spec)
+                elif b"\n" in spec.buf:
+                    self._process_lines(spec)
 
     def _handle_room(self, client: LobbyClient, raw: str) -> None:
         room = client.room
@@ -1550,9 +1905,35 @@ class Server:
             if room.clients:
                 self._broadcast_room(room, f"{client.name} left {self._room_summary(room)}")
             else:
-                self.rooms.pop(room.id, None)
+                self._close_open_room(room)
             client.send(f"left game #{room.id}.\n" + self._games_listing())
             self._send_prompt(client)
+            return
+        if cmd in ("spectate", "spec", "watch", "w"):
+            if args:
+                raw_id = args[0].lstrip("#")
+                if not raw_id.isdigit():
+                    client.send(f"invalid game id {args[0]!r}\n")
+                    self._send_prompt(client)
+                    return
+                target = self.rooms.get(int(raw_id))
+                if target is None:
+                    client.send(f"no game #{raw_id}\n")
+                    self._send_prompt(client)
+                    return
+            else:
+                target = room
+            if target is room and len(room.clients) == 1:
+                client.send(f"you are the only player in game #{room.id}\n")
+                self._send_prompt(client)
+                return
+            room.clients.remove(client)
+            client.room = None
+            if room.clients:
+                self._broadcast_room(room, f"{client.name} left {self._room_summary(room)}")
+            else:
+                self._close_open_room(room)
+            self._spectate_room(client, target)
             return
         if cmd in ("quit", "q", "exit"):
             client.send("bye!\n")
@@ -1615,6 +1996,73 @@ class Server:
         client.send(f"unknown command {cmd!r}, try 'help'\n")
         self._send_prompt(client)
 
+    def _handle_spectating(self, client: LobbyClient, raw: str) -> None:
+        room = client.spectating
+        assert room is not None
+        tokens = raw.split()
+        if not tokens:
+            self._send_prompt(client)
+            return
+        cmd = tokens[0].lower()
+
+        if cmd in ("help", "h", "?"):
+            client.send(SPECTATE_HELP)
+            self._send_prompt(client)
+            return
+        if cmd in ("board", "b", "look", "clear", "cls"):
+            if room.match is not None:
+                client.send(room.match.spectator_screen(bot_mode=client.bot_mode))
+            else:
+                client.send(self._room_summary(room) + "\n")
+                self._send_prompt(client)
+            return
+        if cmd in ("who", "status", "info"):
+            if room.match is not None:
+                names = [s.name + (" (bot)" if s.is_bot else "") for s in room.match.seats]
+                specs = [c.name for c in room.spectators]
+                line = f"game #{room.id} in progress: {', '.join(names)}"
+                if specs:
+                    line += f" | spectating: {', '.join(specs)}"
+                client.send(line + "\n")
+            else:
+                client.send(self._room_summary(room) + "\n")
+                self._send_prompt(client)
+            return
+        if cmd in ("leave", "back", "exit", "lobby"):
+            client.spectating = None
+            if client in room.spectators:
+                room.spectators.remove(client)
+            if room.match is not None:
+                room.match.remove_spectator(client, announce=True)
+            else:
+                self._broadcast_room(room, f"{client.name} stopped spectating {self._room_summary(room)}")
+            prefix = CLEAR if room.is_playing else ""
+            client.send(f"{prefix}stopped spectating game #{room.id}.\n" + self._games_listing())
+            self._send_prompt(client)
+            return
+        if cmd in ("play", "join", "j"):
+            if room.is_playing:
+                client.send(
+                    f"game #{room.id} is already in progress — you can join once it finishes, or type 'leave'\n"
+                )
+                return
+            if room.total_players >= MAX_PLAYERS:
+                client.send(f"game #{room.id} is full ({MAX_PLAYERS}/{MAX_PLAYERS})\n")
+                self._send_prompt(client)
+                return
+            client.spectating = None
+            if client in room.spectators:
+                room.spectators.remove(client)
+            self._join_room(client, room)
+            return
+        if cmd in ("quit", "q"):
+            client.send("bye!\n")
+            self._drop_client(client)
+            return
+
+        client.send("spectating — type 'leave' for lobby, 'clear' to redraw, or 'help'\n")
+        self._send_prompt(client)
+
     def _process_lines(self, client: LobbyClient) -> None:
         while b"\n" in client.buf and client.conn in self.clients:
             nl = client.buf.index(b"\n")
@@ -1624,6 +2072,8 @@ class Server:
                 self._handle_name(client, line)
             elif client.room is not None:
                 self._handle_room(client, line)
+            elif client.spectating is not None:
+                self._handle_spectating(client, line)
             else:
                 self._handle_lobby(client, line)
 

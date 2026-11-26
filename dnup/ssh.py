@@ -140,8 +140,8 @@ class SSHTransport:
         peer = process.get_extra_info("peername") or ("?", 0)
         addr = (str(peer[0]), int(peer[1])) if len(peer) >= 2 else ("?", 0)
         ssh_user = (process.get_extra_info("username") or "").strip()
-        has_pty = process.get_terminal_type() is not None
-        if has_pty:
+        use_alt_screen = process.get_terminal_type() is not None and "bot" not in ssh_user.lower()
+        if use_alt_screen:
             try:
                 process.stdout.write(ALT_SCREEN_ON + CLEAR)
                 await process.stdout.drain()
@@ -211,7 +211,7 @@ class SSHTransport:
                 bridge_sock.close()
             except OSError:
                 pass
-            if has_pty and not process.is_closing():
+            if use_alt_screen and not process.is_closing():
                 try:
                     process.stdout.write(ALT_SCREEN_OFF)
                     await process.stdout.drain()
